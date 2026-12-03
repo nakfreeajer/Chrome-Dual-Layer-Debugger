@@ -97,3 +97,8 @@ There is no automated documentation doorbell. When accepted work materially chan
 
 ## Non-regression
 Accepted closed capabilities become dependencies. Reopen only when direct current evidence shows the documented contract has failed.
+
+
+## AMO v5.2 manual operating contract
+
+Apply the Human-approved AMO v5.2 adoption in AGENTS.md. Extend existing milestone records with verified repository authority, candidate preservation, bounded publication grants, portable evidence, workspace disposition and durable asset closure. Verify applicable obligations before dependent successors. Historical workspace paths are provenance only; use the verified designated checkout. Preserve manual Human relay, mandatory Objective Lock checks, anti-drift rules, accepted capability reuse, protected areas and historical STOP. Full task instructions and reports remain in Drive; GitHub is primary for accepted implementation and technical evidence. No automated Orchestrator is introduced. Enforce manually until Q52 qualification is verified.

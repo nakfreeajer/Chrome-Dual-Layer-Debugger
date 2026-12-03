@@ -169,3 +169,19 @@ The local workspace bootstrap at `C:\Users\nitro\Projects\Chrome-Dual-Remote-Deb
 ## Consumer boundary
 
 CDLD is the intended single consumer-facing Chrome/Chromium automation and debugging contract for ordinary Playwright semantics plus supported GAS/OOPIF capabilities, only where each contract is qualified. Playwright and `gas-remote-debug` are internal components. Consumer projects own their application logic, fixtures, test definitions, and business acceptance; they must not duplicate recursive GAS/OOPIF raw-CDP discovery by default. No full Playwright API compatibility or ready public SDK is claimed: `package.json` remains private and a stable external import contract is not yet qualified. A measured gap, bounded alternative, and Human permission are required before any consumer-side raw-CDP exception.
+
+
+## AMO v5.2 governance adoption - 2026-12-03
+
+- Human-authorized finite documentation-only exception. CDLD-OBJECTIVE-001 v1.0 and Charter v1.1 remain unchanged.
+- Normative authority: https://docs.google.com/document/d/147srnJS_5QpxofyG_TkmpSfCBuSxskRZEnsjniNG3Ss/edit
+- OS-29: GitHub-first authority for accepted implementation, technical documentation and recoverable evidence. Verify exact repository, ref, accepted SHA, visibility and canonical records.
+- OS-30: Preserve material candidate outcomes, including failed, partial, blocked and stopped work, with base/candidate revision, validation, disposition and verified off-machine recovery.
+- OS-31: Require finite explicit publication grants, sensitive-content review, remote SHA and ancestry verification. Acceptance alone grants no push permission.
+- OS-32: Preserve portable evidence, unique executable discoveries, required fixtures, dependency pins and verified restricted artifact references. Never publish private raw evidence or credentials.
+- OS-33: Maintain designated checkouts and registered worktrees. Classify tracked, untracked and relevant ignored assets. No destructive cleanup without authorization and verified preservation.
+- OS-34: Verify revision, environment, branch ownership and durable handoff before machine transfers. No uncontrolled concurrent mutations or simultaneous active-session reuse. Provision credentials independently.
+- OS-35: Independently qualify isolated clean clones with pinned dependencies, approved offline tests and reconstructable project state. Record results and limitations.
+- OS-36: Resolve durable asset closure obligations before dependent successors. Missing authority or evidence requires HOLD with owner, next action and deadline. Curation NONE does not waive preservation.
+- Historical workspace paths above are evidence only, not active runtime prerequisites. Resolve the designated repository checkout dynamically.
+- HISTORICAL_STOP_TRIGGERED and F36 INCONCLUSIVE/EXHAUSTED remain binding. Preserve CORE-01 through CORE-07, the 19 common operations, five deferred capabilities and all unresolved release gates. No automated orchestration, browser operation, implementation, commit, push or successor milestone is authorized. Q52-01 through Q52-08 qualification remains pending.
