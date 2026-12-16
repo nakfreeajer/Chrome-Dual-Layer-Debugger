@@ -77,7 +77,10 @@ export function validateTestAuthorization(
 ): void {
   if (!authorization || authorization.mode !== 'TEST') throw new Error('AUTHORIZATION_REQUIRED');
   if (authorization.backend !== backend || authorization.targetId !== targetId) throw new Error('TARGET_MISMATCH');
-  if (!authorization.fixtureId.trim() || !authorization.approvalReference.trim()) throw new Error('AUTHORIZATION_REQUIRED');
+  if (!authorization.fixtureId.trim() || authorization.fixtureId.includes('\0')
+    || !authorization.approvalReference.trim() || authorization.approvalReference.length > 512
+    || authorization.approvalReference.includes('\0')) throw new Error('AUTHORIZATION_REQUIRED');
+  // approvalReference is only an audit label. Human authorization comes from the operator workflow.
 }
 
 const MUTATING_OPERATIONS = new Set<ActionOperation>([

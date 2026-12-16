@@ -8,12 +8,60 @@ import type { ActionBackend, TestTargetAuthorization, TestingBackendId } from '.
 import type { SmokeScenario } from './SmokeScenario.js';
 import type { SmokeTarget } from './SmokeScenario.js';
 import { FixtureLifecycleController, createDefaultFixtureLifecycleJournal, type FixtureLifecycleJournal, type FixtureLifecycleSummary, type FixtureRuntimeTargetIdentity, type SyntheticFixtureDriver } from './FixtureLifecycle.js';
+import { validateLoopbackTestEndpoint } from '../core/TestSafetyBoundary.js';
+
+interface TrustedRuntimeTargetBindingRecord {
+  fixtureId: string;
+  leaseId: string;
+  identity: FixtureRuntimeTargetIdentity;
+  page: Page;
+  scope: Page | Frame;
+  target: SmokeTarget;
+}
+
+// A structurally valid identity is not proof. The exact identity object is
+// capability-branded only after the native GAS context, Playwright Frame, and
+// one-use runner-owned PAGE receipt have all been checked in this module.
+const trustedRuntimeTargetBindings = new WeakMap<object, TrustedRuntimeTargetBindingRecord>();
+
+function issueTrustedRuntimeTargetBinding(record: TrustedRuntimeTargetBindingRecord): void {
+  trustedRuntimeTargetBindings.set(record.identity, record);
+}
+
+/** Consume the one-use CDLD proof associated with this exact runtime identity object. */
+export function consumeTrustedRuntimeTargetBindingEvidence(
+  identity: unknown,
+  fixtureId: string,
+  fixtureLeaseId: string,
+  resolvedTarget?: SmokeTarget,
+): boolean {
+  if (!identity || typeof identity !== 'object') return false;
+  const record = trustedRuntimeTargetBindings.get(identity);
+  if (!record) return false;
+  trustedRuntimeTargetBindings.delete(identity);
+  const boundIdentity = record.identity;
+  const frame = record.scope === record.page ? undefined : record.scope as Frame;
+  const currentScope = record.scope === record.page
+    ? !record.page.isClosed()
+    : !record.page.isClosed() && frame!.page() === record.page && record.page.frames().includes(frame!);
+  const currentTarget = !resolvedTarget || (resolvedTarget.pageUrl === record.page.url()
+    && (record.scope === record.page ? resolvedTarget.scope.kind === 'PAGE'
+      : resolvedTarget.scope.kind === 'FRAME' && resolvedTarget.scope.url === frame!.url()));
+  const nativeFrameAssociation = boundIdentity.backend !== 'GAS_OOPIF'
+    || (record.scope !== record.page && record.scope !== record.page.mainFrame()
+      && (record.scope as Frame).parentFrame() === record.page.mainFrame()
+      && boundIdentity.scopeKind === 'FRAME' && boundIdentity.targetId === boundIdentity.frameId
+      && boundIdentity.frameId === boundIdentity.playwrightFrameId
+      && boundIdentity.parentFrameId === boundIdentity.pageFrameId);
+  return record.identity === identity && record.fixtureId === fixtureId && record.leaseId === fixtureLeaseId
+    && currentScope && currentTarget && nativeFrameAssociation;
+}
 
 interface DebugTarget { id?: unknown; targetId?: unknown; type?: unknown; url?: unknown; }
 type FetchTargets = (url: string) => Promise<DebugTarget[]>;
 
 async function defaultFetchTargets(url: string): Promise<DebugTarget[]> {
-  const response = await fetch(url, { signal: AbortSignal.timeout(3000) });
+  const response = await fetch(url, { signal: AbortSignal.timeout(3000), redirect: 'manual' });
   if (!response.ok) throw new Error('Unable to read browser target list');
   const targets: unknown = await response.json();
   if (!Array.isArray(targets)) throw new Error('Browser target list is malformed');
@@ -42,6 +90,8 @@ export interface TestPageSessionOptions {
   approvalReference: string;
   scenario?: Pick<SmokeScenario, 'scenarioId' | 'target'>;
   fixtureId?: string;
+  /** Trusted host fixture identity; never sourced from CLI text as proof of ownership. */
+  trustedFixtureId?: string;
   target?: SmokeTarget;
   discovery?: PlaywrightBrowserDiscovery;
   gasAdapter?: GasAdapter;
@@ -64,6 +114,7 @@ export class TestPageSession {
   readonly authorization: TestTargetAuthorization;
   readonly selectedTargetId: string;
   readonly selectedScope: Page | Frame;
+  readonly resolvedTarget: SmokeTarget;
   private readonly authorizedPageOrigin: string;
   private readonly authorizedScopeOrigin: string;
   private readonly selectedScopeKind: 'PAGE' | 'FRAME';
@@ -78,6 +129,7 @@ export class TestPageSession {
     authorization: TestTargetAuthorization,
     selectedTargetId: string,
     selectedScope: Page | Frame,
+    resolvedTarget: SmokeTarget,
     authorizedPageOrigin: string,
     authorizedScopeOrigin: string,
     fixtureLifecycle?: FixtureLifecycleController
@@ -89,6 +141,7 @@ export class TestPageSession {
     this.authorization = authorization;
     this.selectedTargetId = selectedTargetId;
     this.selectedScope = selectedScope;
+    this.resolvedTarget = resolvedTarget;
     this.authorizedPageOrigin = authorizedPageOrigin;
     this.authorizedScopeOrigin = authorizedScopeOrigin;
     this.selectedScopeKind = selectedScope === page ? 'PAGE' : 'FRAME';
@@ -120,21 +173,28 @@ export class TestPageSession {
 
   static async open(options: TestPageSessionOptions): Promise<TestPageSession> {
     if (options.backend !== 'PLAYWRIGHT' && options.backend !== 'GAS_OOPIF') throw new Error('A supported TEST backend is required');
+    validateLoopbackTestEndpoint(options.endpoint);
     if (typeof options.approvalReference !== 'string' || !options.approvalReference.trim()
       || options.approvalReference.length > 512 || options.approvalReference.includes('\0')) {
       throw new Error('A valid TEST approval reference is required before browser navigation');
     }
-    const fixtureId = options.scenario?.scenarioId ?? options.fixtureId;
+    if (!options.fixtureLifecycle) {
+      throw new Error('TEST_FIXTURE_OWNERSHIP_REQUIRED');
+    }
+    const fixtureId = options.trustedFixtureId ?? options.scenario?.scenarioId ?? options.fixtureId;
     const target = options.scenario?.target ?? options.target;
     if (typeof fixtureId !== 'string' || !fixtureId.trim() || fixtureId.includes('\0')) {
       throw new Error('A valid TEST fixture identity is required before browser navigation');
     }
     if (!target || typeof target.pageUrl !== 'string') throw new Error('A valid TEST target is required before browser navigation');
-    if (options.fixtureLifecycle && (options.backend !== 'PLAYWRIGHT' || target.scope.kind !== 'PAGE')) {
+    const dynamicGasFrame = options.backend === 'GAS_OOPIF' && target.scope.kind === 'PAGE'
+      && options.fixtureLifecycle.driver.ownership === 'HUMAN_MANAGED_EXTERNAL'
+      && options.fixtureLifecycle.driver.gasFrameResolution === 'DIRECT_CHILD_OF_AUTHORIZED_PAGE';
+    if (options.backend === 'GAS_OOPIF' && target.scope.kind !== 'FRAME' && !dynamicGasFrame) {
       throw new Error('FIXTURE_LIFECYCLE_SCOPE_UNSUPPORTED');
     }
     const authorizedPageOrigin = TestPageSession.originOf(target.pageUrl);
-    const authorizedScopeOrigin = target.scope.kind === 'FRAME' ? TestPageSession.originOf(target.scope.url) : authorizedPageOrigin;
+    let authorizedScopeOrigin = target.scope.kind === 'FRAME' ? TestPageSession.originOf(target.scope.url) : authorizedPageOrigin;
     const discovery = options.discovery ?? new PlaywrightBrowserDiscovery(options.endpoint);
     const gas = options.gasAdapter ?? new GasAdapter();
     const fetchTargets = options.fetchTargets ?? defaultFetchTargets;
@@ -155,7 +215,9 @@ export class TestPageSession {
       let selectedTargetId = created.pageId;
       let exactScopeUrl = target.pageUrl;
       let targetType: 'page' | 'iframe' = 'page';
+      let resolvedTarget: SmokeTarget = target;
       let selectedFrameId: string | undefined;
+      let nativeFrameIdentity: Awaited<ReturnType<PlaywrightBrowserDiscovery['observeRunnerOwnedOopifFrame']>> | undefined;
       if (target.scope.kind === 'FRAME') {
         const selected = await discovery.selectRunnerOwnedFrame(page, target.scope.url, created.discovered);
         selectedScope = selected.frame;
@@ -163,8 +225,19 @@ export class TestPageSession {
         selectedFrameId = selected.frameId;
         exactScopeUrl = target.scope.url;
         targetType = 'iframe';
+        if (options.backend === 'GAS_OOPIF') {
+          nativeFrameIdentity = await discovery.observeRunnerOwnedOopifFrame(page, selected.frame);
+        }
+      } else if (dynamicGasFrame) {
+        const selected = await discovery.selectUniqueRunnerOwnedGasHtmlServiceFrame(page);
+        selectedScope = selected.frame;
+        exactScopeUrl = selected.url;
+        targetType = 'iframe';
+        resolvedTarget = Object.freeze({ pageUrl: target.pageUrl, scope: Object.freeze({ kind: 'FRAME' as const, url: selected.url }) });
+        authorizedScopeOrigin = TestPageSession.originOf(selected.url);
+        nativeFrameIdentity = await discovery.observeRunnerOwnedOopifFrame(page, selected.frame);
       }
-      if (TestPageSession.originOf(page.url()) !== authorizedPageOrigin) throw new Error('TARGET_ENVELOPE_VIOLATION');
+      if (TestPageSession.originOf(page.url()) !== authorizedPageOrigin || (dynamicGasFrame && page.url() !== target.pageUrl)) throw new Error('TARGET_ENVELOPE_VIOLATION');
       if (selectedScope !== page && TestPageSession.originOf((selectedScope as Frame).url()) !== authorizedScopeOrigin) throw new Error('TARGET_ENVELOPE_VIOLATION');
       let backend: ActionBackend;
       let authorization: TestTargetAuthorization;
@@ -172,7 +245,7 @@ export class TestPageSession {
       if (options.backend === 'PLAYWRIGHT') {
         if (fixtureLifecycle) {
           if (selectedScope === page) {
-            runtimeIdentity = { backend: 'PLAYWRIGHT', scopeKind: 'PAGE', contextId: created.discovered.contextId, pageId: created.pageId };
+            runtimeIdentity = Object.freeze({ backend: 'PLAYWRIGHT', scopeKind: 'PAGE', contextId: created.discovered.contextId, pageId: created.pageId });
           } else {
             const findFrame = (frames: typeof created.discovered.frames): typeof created.discovered.frames[number] | undefined => {
               for (const frame of frames) {
@@ -184,8 +257,8 @@ export class TestPageSession {
             };
             const discoveredFrame = findFrame(created.discovered.frames);
             if (!discoveredFrame?.protocolFrameId || !selectedFrameId) throw new Error('FIXTURE_TARGET_PROTOCOL_IDENTITY_UNAVAILABLE');
-            runtimeIdentity = { backend: 'PLAYWRIGHT', scopeKind: 'FRAME', contextId: created.discovered.contextId,
-              pageId: created.pageId, frameId: selectedFrameId, protocolFrameId: discoveredFrame.protocolFrameId };
+            runtimeIdentity = Object.freeze({ backend: 'PLAYWRIGHT', scopeKind: 'FRAME', contextId: created.discovered.contextId,
+              pageId: created.pageId, frameId: selectedFrameId, protocolFrameId: discoveredFrame.protocolFrameId });
           }
         }
         backend = new PlaywrightActionBackend(selectedTargetId, selectedScope);
@@ -193,24 +266,47 @@ export class TestPageSession {
       } else {
         const nativeTargetId = await findExactTarget(options.endpoint, targetType, exactScopeUrl, fetchTargets);
         const contexts: GasTestTargetContext[] = await gas.connectTestTarget(options.endpoint, {
-          mode: 'TEST', targetId: nativeTargetId, fixtureId, approvalReference: options.approvalReference
-        });
+          mode: 'TEST', scopeKind: 'FRAME', targetId: nativeTargetId, fixtureId, approvalReference: options.approvalReference
+        }, fixtureLifecycle!);
         if (contexts.length !== 1 || contexts[0].targetId !== nativeTargetId) throw new Error('Authorized GAS target has an ambiguous default execution context');
-        if (fixtureLifecycle) runtimeIdentity = { backend: 'GAS_OOPIF', scopeKind: target.scope.kind, targetId: contexts[0].targetId,
-          sessionId: contexts[0].sessionId, executionContextId: contexts[0].executionContextId, frameId: contexts[0].frameId };
+        if (!nativeFrameIdentity || contexts[0].targetId !== nativeFrameIdentity.frameId
+          || contexts[0].frameId !== nativeFrameIdentity.frameId
+          || contexts[0].parentFrameId !== nativeFrameIdentity.pageFrameId) {
+          throw new Error('GAS_NATIVE_FRAME_BINDING_MISMATCH');
+        }
+        if (fixtureLifecycle) runtimeIdentity = Object.freeze({ backend: 'GAS_OOPIF', scopeKind: resolvedTarget.scope.kind, targetId: contexts[0].targetId,
+          sessionId: contexts[0].sessionId, executionContextId: contexts[0].executionContextId, frameId: contexts[0].frameId,
+          pageFrameId: nativeFrameIdentity.pageFrameId, playwrightFrameId: nativeFrameIdentity.frameId,
+          parentFrameId: contexts[0].parentFrameId });
         backend = new GasOopifActionBackend(nativeTargetId, contexts[0].sessionId, contexts[0].executionContextId, gas);
         authorization = { mode: 'TEST', backend: options.backend, targetId: nativeTargetId, fixtureId, approvalReference: options.approvalReference };
         selectedTargetId = nativeTargetId;
       }
       if (fixtureLifecycle) {
         if (!runtimeIdentity) throw new Error('FIXTURE_TARGET_RUNTIME_IDENTITY_UNAVAILABLE');
+        const ownerIdentity: RunnerOwnedPageIdentity = { backend: 'PLAYWRIGHT', scopeKind: 'PAGE',
+          contextId: created.discovered.contextId, pageId: created.pageId };
         const ownerVerification = created.ownerReceipt ? discovery.consumeRunnerOwnedPageReceipt(
-          created.ownerReceipt, fixtureLease!.leaseId, page, runtimeIdentity as RunnerOwnedPageIdentity) ?? undefined : undefined;
+          created.ownerReceipt, fixtureLease!.leaseId, page, ownerIdentity) ?? undefined : undefined;
+        if (ownerVerification && fixtureLease) {
+          issueTrustedRuntimeTargetBinding({
+            fixtureId,
+            leaseId: fixtureLease.leaseId,
+            identity: runtimeIdentity,
+            page,
+            scope: selectedScope,
+            target: resolvedTarget,
+          });
+        }
         await fixtureLifecycle.bindTarget({ fixtureId, runtimeIdentity, target: {
           pageUrl: page.url(), scope: selectedScope === page ? { kind: 'PAGE' } : { kind: 'FRAME', url: (selectedScope as Frame).url() }
-        }, ownerVerification, page });
+        }, ownerVerification, ownerIdentity, page });
+        if (runtimeIdentity.backend === 'GAS_OOPIF') gas.authorizeTestTargetBinding(fixtureLifecycle, runtimeIdentity);
       }
-      return new TestPageSession(discovery, gas, page, backend, authorization, selectedTargetId, selectedScope, authorizedPageOrigin, authorizedScopeOrigin, fixtureLifecycle);
+      const boundTarget: SmokeTarget = selectedScope === page ? resolvedTarget : Object.freeze({ pageUrl: page.url(),
+        scope: Object.freeze({ kind: 'FRAME' as const, url: (selectedScope as Frame).url() }) });
+      return new TestPageSession(discovery, gas, page, backend, authorization, selectedTargetId, selectedScope, boundTarget,
+        authorizedPageOrigin, authorizedScopeOrigin, fixtureLifecycle);
     } catch (error) {
       let resourcesClosed: 'VERIFIED' | 'FAILED' = 'VERIFIED';
       if (page) {

@@ -8,20 +8,21 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Timeline } from '../../src/trace/Timeline.js';
 import type { ActionBackend, ActionOutcome, ActionStep, TestTargetAuthorization } from '../../src/testing/ActionContract.js';
-import { runSmokeCli, parseSmokeCliOptions, parseCliOptions, SMOKE_CLI_CONTRACT, type SmokeCliDependencies } from '../../src/cli/main.js';
+import { runSmokeCli, runTrustedConsumerSmoke, runCdldConsumerSmoke, prepareCdldConsumerSmokeRequest, TRUSTED_CONSUMER_CONTRACT, parseSmokeCliOptions, parseCliOptions, SMOKE_CLI_CONTRACT, type CdldConsumerSmokeRequest, type SmokeCliDependencies } from '../../src/cli/main.js';
+import { TestPageSession } from '../../src/testing/TestPageSession.js';
 import type { SmokeScenario } from '../../src/testing/SmokeScenario.js';
 import type { FixtureLifecycleSummary, SyntheticFixtureDriver } from '../../src/testing/FixtureLifecycle.js';
 
-const scenarioInput = {
+const scenarioInput: SmokeScenario = {
   schemaVersion: 1, scenarioId: 'cli-synthetic', target: { pageUrl: 'http://127.0.0.1/app', scope: { kind: 'PAGE' } },
   steps: [{ stepId: 'check-label', kind: 'assert', operation: 'readText', selector: '#label', predicate: 'equals', expected: 'synthetic' }]
 };
 
-function makeBackend(ok: boolean, actions?: { count: number }): ActionBackend {
+function makeBackend(ok: boolean, actions?: { count: number }, backendId: 'PLAYWRIGHT' | 'GAS_OOPIF' = 'PLAYWRIGHT'): ActionBackend {
   return {
-    backend: 'PLAYWRIGHT', targetId: 'cli-page',
-    async execute(step: ActionStep): Promise<ActionOutcome> { if (actions) actions.count += 1; return { stepId: step.stepId, operation: step.operation, backend: 'PLAYWRIGHT', ok, value: 'synthetic' }; },
-    async assert(step: ActionStep): Promise<ActionOutcome> { if (actions) actions.count += 1; return { stepId: step.stepId, operation: step.operation, backend: 'PLAYWRIGHT', ok, value: 'secret-value' }; }
+    backend: backendId, targetId: 'cli-page',
+    async execute(step: ActionStep): Promise<ActionOutcome> { if (actions) actions.count += 1; return { stepId: step.stepId, operation: step.operation, backend: backendId, ok, value: 'synthetic' }; },
+    async assert(step: ActionStep): Promise<ActionOutcome> { if (actions) actions.count += 1; return { stepId: step.stepId, operation: step.operation, backend: backendId, ok, value: 'secret-value' }; }
   };
 }
 
@@ -88,6 +89,132 @@ test('smoke CLI requires arguments and rejects unknown, duplicate, malformed and
   assert.throws(() => parseSmokeCliOptions([...cliArgs, '--failure-artifact', 'x', '--synthetic-failure-details', '--synthetic-failure-details']), /Duplicate/);
   assert.equal(parseSmokeCliOptions([...cliArgs, '--fixture-lifecycle']).fixtureLifecycle, true);
   assert.throws(() => parseSmokeCliOptions([...cliArgs, '--fixture-lifecycle', '--fixture-lifecycle']), /Duplicate/);
+});
+
+test('trusted consumer contract is versioned and rejects unsupported remote TEST before effects', async () => {
+  assert.deepEqual(TRUSTED_CONSUMER_CONTRACT, { contractId: 'cdld.trusted-consumer', contractVersion: 1 });
+  let setupCalls = 0;
+  const driver = { ...noOpFixtureDriver, async setup() { setupCalls += 1; return {}; } };
+  await assert.rejects(runTrustedConsumerSmoke({ backend: 'PLAYWRIGHT', endpoint: 'https://remote.example:9444',
+    approvalReference: 'audit-label-only', fixtureId: 'trusted-fixture', scenario: scenarioInput,
+    timelinePath: 'timeline.jsonl', fixtureDriver: driver }), /loopback/);
+  assert.equal(setupCalls, 0);
+  await assert.rejects(runTrustedConsumerSmoke({ backend: 'GAS_OOPIF', endpoint: 'http://127.0.0.1:9444',
+    approvalReference: 'audit-label-only', fixtureId: 'trusted-fixture', scenario: scenarioInput,
+    timelinePath: 'timeline.jsonl', fixtureDriver: driver }), /FIXTURE_LIFECYCLE_SCOPE_UNSUPPORTED/);
+  assert.equal(setupCalls, 0);
+});
+
+test('unified CDLD consumer routes ordinary and Apps Script targets internally with one readText contract', () => {
+  assert.deepEqual(TRUSTED_CONSUMER_CONTRACT, { contractId: 'cdld.trusted-consumer', contractVersion: 1 });
+  const common = {
+    endpoint: 'http://127.0.0.1:9444', approvalReference: 'audit-label', fixtureId: 'trusted-fixture',
+    timelinePath: 'timeline.jsonl', fixtureDriver: noOpFixtureDriver
+  };
+  const ordinary: CdldConsumerSmokeRequest = { ...common, scenario: scenarioInput };
+  assert.equal('backend' in ordinary, false);
+  const ordinaryPrepared = prepareCdldConsumerSmokeRequest(ordinary);
+  assert.equal(ordinaryPrepared.backend, 'PLAYWRIGHT');
+  assert.equal(ordinaryPrepared.scenario.target.pageUrl, scenarioInput.target.pageUrl);
+  assert.deepEqual(ordinaryPrepared.scenario.steps, scenarioInput.steps);
+
+  const gasScenario: SmokeScenario = { ...scenarioInput,
+    target: { pageUrl: 'https://script.google.com/macros/s/synthetic-id/exec',
+      scope: { kind: 'FRAME', url: 'https://synthetic-id.script.googleusercontent.com/fixture-frame' } }
+  };
+  const gasPrepared = prepareCdldConsumerSmokeRequest({ ...common, scenario: gasScenario });
+  assert.equal(gasPrepared.backend, 'GAS_OOPIF');
+  assert.equal(gasPrepared.scenario.target.scope.kind, 'FRAME');
+
+  assert.throws(() => prepareCdldConsumerSmokeRequest({ ...ordinary, backend: 'GAS_OOPIF' } as CdldConsumerSmokeRequest), /REQUEST_UNSUPPORTED/);
+  assert.throws(() => prepareCdldConsumerSmokeRequest({ ...ordinary, scenario: { ...scenarioInput,
+    steps: [{ stepId: 'mutate', kind: 'action', operation: 'fill', selector: '#input', value: 'x' }] } }), /READ_TEXT_EQUALITY_ONLY/);
+  assert.throws(() => prepareCdldConsumerSmokeRequest({ ...ordinary, scenario: { ...scenarioInput,
+    steps: [...scenarioInput.steps, { ...scenarioInput.steps[0], stepId: 'second' }] } }), /READ_TEXT_EQUALITY_ONLY/);
+});
+
+test('unified consumer executes ordinary and GAS routed requests through the existing smoke runner', async () => {
+  const originalOpen = TestPageSession.open;
+  const driver = noOpFixtureDriver;
+  let captured: Parameters<typeof TestPageSession.open>[0] | undefined;
+  TestPageSession.open = async (options) => {
+    captured = options;
+    return { backend: makeBackend(true, undefined, options.backend), authorization: { mode: 'TEST', backend: options.backend,
+      targetId: 'cli-page', fixtureId: options.trustedFixtureId!, approvalReference: options.approvalReference },
+      assertTargetEnvelope() {}, async beginFixtureRun() {}, async finishFixtureRun() {}, async close() {
+        return { schemaVersion: 1, runId: 'unified-run', fixtureId: options.trustedFixtureId!, driverId: driver.driverId,
+          setupStatus: 'VERIFIED', ownershipStatus: 'VERIFIED', resetStatus: 'VERIFIED', resetVerificationStatus: 'VERIFIED',
+          targetBindingStatus: 'VERIFIED', runStatus: 'VERIFIED', browserResourceClosureStatus: 'VERIFIED', teardownStatus: 'VERIFIED',
+          cleanupVerificationStatus: 'VERIFIED', overallStatus: 'PASS' };
+      } } as unknown as TestPageSession;
+  };
+  try {
+    const common = { endpoint: 'http://127.0.0.1:9444', approvalReference: 'audit-label', fixtureId: 'trusted-fixture',
+      timelinePath: '.agent-work/artifacts/unified-consumer-routing-test.jsonl', fixtureDriver: driver };
+    const ordinary = await runCdldConsumerSmoke({ ...common, scenario: scenarioInput });
+    assert.equal(ordinary.contractId, 'cdld.trusted-consumer');
+    assert.equal(ordinary.contractVersion, 1);
+    assert.equal(ordinary.exitCode, 0);
+    assert.equal(ordinary.result?.status, 'PASS');
+    assert.equal(captured?.backend, 'PLAYWRIGHT');
+
+    const gasScenario: SmokeScenario = { ...scenarioInput, scenarioId: 'unified-gas-read',
+      target: { pageUrl: 'https://script.google.com/macros/s/synthetic-id/exec',
+        scope: { kind: 'FRAME', url: 'https://synthetic-id.script.googleusercontent.com/fixture-frame' } }
+    };
+    const gas = await runCdldConsumerSmoke({ ...common, scenario: gasScenario });
+    assert.equal(gas.contractId, 'cdld.trusted-consumer');
+    assert.equal(gas.contractVersion, 1);
+    assert.equal(gas.exitCode, 0);
+    assert.equal(gas.result?.status, 'PASS');
+    assert.equal(captured?.backend, 'GAS_OOPIF');
+  } finally {
+    TestPageSession.open = originalOpen;
+  }
+});
+
+test('trusted consumer passes its typed driver and fixture binding through the existing smoke/action contract', async () => {
+  const originalOpen = TestPageSession.open;
+  const driver = noOpFixtureDriver;
+  let captured: Parameters<typeof TestPageSession.open>[0] | undefined;
+  TestPageSession.open = async (options) => {
+    captured = options;
+    return { backend: makeBackend(true, undefined, options.backend), authorization: { mode: 'TEST', backend: options.backend, targetId: 'cli-page',
+      fixtureId: options.trustedFixtureId!, approvalReference: options.approvalReference },
+    assertTargetEnvelope() {}, async beginFixtureRun() {}, async finishFixtureRun() {}, async close() {
+      return { schemaVersion: 1, runId: 'trusted-run', fixtureId: options.trustedFixtureId!, driverId: driver.driverId,
+        setupStatus: 'VERIFIED', ownershipStatus: 'VERIFIED', resetStatus: 'VERIFIED', resetVerificationStatus: 'VERIFIED',
+        targetBindingStatus: 'VERIFIED', runStatus: 'VERIFIED', browserResourceClosureStatus: 'VERIFIED', teardownStatus: 'VERIFIED',
+        cleanupVerificationStatus: 'VERIFIED', overallStatus: 'PASS' };
+    } } as unknown as TestPageSession;
+  };
+  try {
+    const result = await runTrustedConsumerSmoke({ backend: 'PLAYWRIGHT', endpoint: 'http://127.0.0.1:9444',
+      approvalReference: 'audit-label-only', fixtureId: 'trusted-fixture-42', scenario: scenarioInput,
+      timelinePath: '.agent-work/artifacts/trusted-consumer-offline-test.jsonl', fixtureDriver: driver });
+    assert.equal(result.contractId, 'cdld.trusted-consumer');
+    assert.equal(result.contractVersion, 1);
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.result?.status, 'PASS');
+    assert.equal(captured?.trustedFixtureId, 'trusted-fixture-42');
+    assert.equal(captured?.fixtureLifecycle?.driver, driver);
+    assert.match(captured?.fixtureLifecycle?.runId ?? '', /^[0-9a-f-]{36}$/i);
+
+    const gasScenario: SmokeScenario = { ...scenarioInput, scenarioId: 'trusted-gas-frame',
+      target: { pageUrl: scenarioInput.target.pageUrl, scope: { kind: 'FRAME', url: 'http://127.0.0.1/child' } } };
+    const gasResult = await runTrustedConsumerSmoke({ backend: 'GAS_OOPIF', endpoint: 'http://127.0.0.1:9444',
+      approvalReference: 'audit-label-only', fixtureId: 'trusted-gas-fixture', scenario: gasScenario,
+      timelinePath: '.agent-work/artifacts/trusted-gas-consumer-offline-test.jsonl', fixtureDriver: driver });
+    assert.equal(gasResult.contractId, 'cdld.trusted-consumer');
+    assert.equal(gasResult.contractVersion, 1);
+    assert.equal(gasResult.exitCode, 0);
+    assert.equal(gasResult.result?.status, 'PASS');
+    assert.equal(captured?.backend, 'GAS_OOPIF');
+    assert.equal(captured?.scenario?.target.scope.kind, 'FRAME');
+    assert.equal(captured?.fixtureLifecycle?.driver, driver);
+  } finally {
+    TestPageSession.open = originalOpen;
+  }
 });
 
 const noOpFixtureDriver: SyntheticFixtureDriver = { driverId: 'synthetic-fixture-driver', async setup() { return {}; }, async verifyOwnership() { return false; },
@@ -231,6 +358,36 @@ test('failure artifact is written only on failure with exact Timeline reference 
     assert.equal(record.output[0].includes('PRIVATE_ACTUAL'), false);
     assert.equal(record.output[0].includes('PRIVATE_EXPECTED'), false);
     assert.equal(JSON.parse(record.output[0]).failureArtifactStatus, 'WRITTEN');
+  } finally { process.chdir(original); await rm(root, { recursive: true, force: true }); }
+});
+
+test('smoke CLI carries the trusted session resolved FRAME target into the scenario and failure record', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cdld-resolved-gas-frame-'));
+  const original = process.cwd();
+  const frameTarget = { pageUrl: 'https://script.google.com/macros/s/authorized/exec',
+    scope: { kind: 'FRAME' as const, url: 'https://fixture.googleusercontent.com/macros/echo?bound=child' } };
+  try {
+    process.chdir(root);
+    const record = { opened: 0, closed: 0, output: [] as string[], timeline: undefined as Timeline | undefined };
+    const base = deps(true, record);
+    const dependencies: SmokeCliDependencies = { ...base,
+      async readScenarioFile() { return { ...scenarioInput, steps: [{ ...scenarioInput.steps[0], expected: 'different' }] }; },
+      async openSession(options) {
+        const session = await base.openSession(options);
+        return { ...session, resolvedTarget: frameTarget,
+          backend: { ...session.backend, async execute(step) { return { stepId: step.stepId, operation: step.operation,
+            backend: 'PLAYWRIGHT', ok: true, value: 'observed' }; } } };
+      }
+    };
+    const code = await runSmokeCli([...cliArgs, '--failure-artifact', '.agent-work/artifacts/resolved-frame.json'], dependencies);
+    assert.equal(code, 2);
+    const artifact = JSON.parse(await readFile('.agent-work/artifacts/resolved-frame.json', 'utf8')) as Record<string, unknown>;
+    const target = artifact.target as Record<string, unknown>;
+    assert.equal(target.scopeKind, 'FRAME');
+    assert.deepEqual(target.origin, { protocol: 'https:', loopback: false,
+      sha256: createHash('sha256').update('https://script.google.com').digest('hex') });
+    assert.deepEqual(target.scopeOrigin, { protocol: 'https:', loopback: false,
+      sha256: createHash('sha256').update('https://fixture.googleusercontent.com').digest('hex') });
   } finally { process.chdir(original); await rm(root, { recursive: true, force: true }); }
 });
 

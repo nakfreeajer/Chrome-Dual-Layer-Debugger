@@ -2,14 +2,15 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, type FileHandle } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { consumeRunnerOwnedPageVerification, type RunnerOwnedPageIdentity, type RunnerOwnedPageVerification } from '../browser/PlaywrightBrowserDiscovery.js';
+import { isEligibleGasHtmlServiceFrameUrl } from '../browser/PlaywrightBrowserDiscovery.js';
 import type { SmokeTarget } from './SmokeScenario.js';
 import { resolveFailureArtifactPath } from './FailureArtifact.js';
 
-export type FixturePhaseStatus = 'NOT_STARTED' | 'IN_PROGRESS' | 'VERIFIED' | 'FAILED' | 'UNKNOWN';
-export type FixtureCleanupStatus = 'VERIFIED' | 'FAILED' | 'UNKNOWN';
+export type FixturePhaseStatus = 'NOT_STARTED' | 'IN_PROGRESS' | 'VERIFIED' | 'FAILED' | 'UNKNOWN' | 'NOT_OWNED';
+export type FixtureCleanupStatus = 'VERIFIED' | 'FAILED' | 'UNKNOWN' | 'NOT_OWNED';
 export type FixtureLifecyclePhase = 'SETUP' | 'VERIFY_OWNERSHIP' | 'RESET' | 'VERIFY_RESET' | 'TARGET_BINDING' | 'RUN' | 'TEARDOWN' | 'VERIFY_CLEANUP' | 'BROWSER_RESOURCES';
 
-export interface SyntheticFixtureLease {
+export interface CdldSyntheticFixtureLease {
   schemaVersion: 1;
   kind: 'CDLD_SYNTHETIC_FIXTURE_LEASE';
   ownership: 'CDLD_SYNTHETIC';
@@ -21,10 +22,27 @@ export interface SyntheticFixtureLease {
   ownedResourceIds: readonly string[];
 }
 
+/** A trusted host may attest a Human-managed deployment without claiming to own or delete it. */
+export interface HumanManagedExternalFixtureLease {
+  schemaVersion: 1;
+  kind: 'CDLD_EXTERNAL_FIXTURE_LEASE';
+  ownership: 'HUMAN_MANAGED_EXTERNAL';
+  fixtureId: string;
+  driverId: string;
+  leaseId: string;
+  target: SmokeTarget;
+  /** External deployments are never represented as CDLD-owned resources. */
+  ownedResourceIds: readonly [];
+}
+
+export type SyntheticFixtureLease = CdldSyntheticFixtureLease | HumanManagedExternalFixtureLease;
+export type FixtureOwnershipKind = SyntheticFixtureLease['ownership'];
+
 export type FixtureRuntimeTargetIdentity =
   | { backend: 'PLAYWRIGHT'; scopeKind: 'PAGE'; contextId: string; pageId: string }
   | { backend: 'PLAYWRIGHT'; scopeKind: 'FRAME'; contextId: string; pageId: string; frameId: string; protocolFrameId: string }
-  | { backend: 'GAS_OOPIF'; scopeKind: 'PAGE' | 'FRAME'; targetId: string; sessionId: string; executionContextId: number; frameId: string };
+  | { backend: 'GAS_OOPIF'; scopeKind: 'PAGE' | 'FRAME'; targetId: string; sessionId: string; executionContextId: number; frameId: string;
+      pageFrameId: string; playwrightFrameId: string; parentFrameId: string };
 
 /** Driver-issued, one-use proof that a newly observed runtime identity belongs to a prepared lease. */
 export interface FixtureTargetAttestation {
@@ -35,6 +53,8 @@ export interface FixtureTargetAttestation {
   challenge: string;
   attestationId: string;
   runtimeIdentitySha256: string;
+  /** Required when a trusted external driver resolves a PAGE lease to a child FRAME. */
+  resolvedTargetSha256?: string;
 }
 
 export interface SyntheticFixtureRequest {
@@ -45,17 +65,27 @@ export interface SyntheticFixtureRequest {
 /** Injected by trusted host code; the CLI never loads a user-supplied module or script. */
 export interface SyntheticFixtureDriver {
   readonly driverId: string;
+  /** Omitted means the existing CDLD_SYNTHETIC ownership contract. */
+  readonly ownership?: FixtureOwnershipKind;
+  /** Opt-in for a trusted host that authorizes a GAS parent PAGE before CDLD resolves its direct child FRAME. */
+  readonly gasFrameResolution?: 'DIRECT_CHILD_OF_AUTHORIZED_PAGE';
   setup(request: SyntheticFixtureRequest): Promise<unknown>;
+  /** Must prove the driver's trusted host authorization/ownership; target URL or page markers alone are insufficient. */
   verifyOwnership(lease: SyntheticFixtureLease): Promise<boolean>;
+  /** Called only for CDLD_SYNTHETIC leases. Never called for Human-managed deployments. */
   reset(lease: SyntheticFixtureLease): Promise<void>;
+  /** For external leases, this is a read-only baseline check and must not mutate the deployed application. */
   verifyReset(lease: SyntheticFixtureLease): Promise<boolean>;
   /**
-   * Must independently prove that the observed target was created/owned for this lease, using trusted host
-   * evidence rather than URL/origin or the caller-supplied identity alone. Return null when unproven.
-   * The fresh challenge prevents a prior lease/session attestation from being replayed.
+   * Must independently prove that the observed target belongs to the authorized fixture represented by
+   * this lease, using trusted host evidence rather than URL/origin or caller-supplied identity alone.
+   * For external leases this binds use of a Human-owned deployment; it does not transfer deployment ownership.
+   * Return null when unproven. The fresh challenge prevents prior attestation replay.
    */
-  attestTargetBinding(lease: SyntheticFixtureLease, actual: FixtureRuntimeTargetIdentity, challenge: string): Promise<FixtureTargetAttestation | null>;
+  attestTargetBinding(lease: SyntheticFixtureLease, actual: FixtureRuntimeTargetIdentity, challenge: string, resolvedTarget?: SmokeTarget): Promise<FixtureTargetAttestation | null>;
+  /** Called only for CDLD_SYNTHETIC leases. External deployments are not torn down by CDLD. */
   teardown(lease: SyntheticFixtureLease): Promise<void>;
+  /** Called only for CDLD_SYNTHETIC leases. External deployment disposition is reported NOT_OWNED. */
   verifyCleanup(lease: SyntheticFixtureLease): Promise<boolean>;
 }
 
@@ -67,7 +97,7 @@ export interface FixtureLifecycleEvidence {
   driverId: string;
   phase: FixtureLifecyclePhase;
   status: FixturePhaseStatus;
-  ownership?: 'CDLD_SYNTHETIC';
+  ownership?: FixtureOwnershipKind;
   resourceCount?: number;
   scopeKind?: 'PAGE' | 'FRAME';
   targetIdentitySha256?: string;
@@ -145,12 +175,18 @@ function validateRuntimeIdentity(value: unknown): value is FixtureRuntimeTargetI
         && typeof item.protocolFrameId === 'string' && idPattern.test(item.protocolFrameId)));
   }
   if (item.backend !== 'GAS_OOPIF') return false;
-  const expectedKeys = ['backend', 'scopeKind', 'targetId', 'sessionId', 'executionContextId', 'frameId'];
+  const expectedKeys = ['backend', 'scopeKind', 'targetId', 'sessionId', 'executionContextId', 'frameId',
+    'pageFrameId', 'playwrightFrameId', 'parentFrameId'];
   if (Object.keys(item).length !== expectedKeys.length || Object.keys(item).some((key) => !expectedKeys.includes(key))) return false;
   return typeof item.targetId === 'string' && idPattern.test(item.targetId)
     && typeof item.sessionId === 'string' && idPattern.test(item.sessionId)
     && Number.isSafeInteger(item.executionContextId) && (item.executionContextId as number) >= 0
-    && typeof item.frameId === 'string' && idPattern.test(item.frameId);
+    && typeof item.frameId === 'string' && idPattern.test(item.frameId)
+    && typeof item.pageFrameId === 'string' && idPattern.test(item.pageFrameId)
+    && typeof item.playwrightFrameId === 'string' && idPattern.test(item.playwrightFrameId)
+    && typeof item.parentFrameId === 'string' && idPattern.test(item.parentFrameId)
+    && item.targetId === item.playwrightFrameId && item.frameId === item.playwrightFrameId
+    && item.parentFrameId === item.pageFrameId;
 }
 
 /** Canonical, privacy-safe digest shared by CDLD and trusted fixture drivers. */
@@ -159,22 +195,40 @@ export function fixtureRuntimeIdentitySha256(identity: FixtureRuntimeTargetIdent
     ? identity.scopeKind === 'PAGE'
       ? { backend: identity.backend, scopeKind: identity.scopeKind, contextId: identity.contextId, pageId: identity.pageId }
       : { backend: identity.backend, scopeKind: identity.scopeKind, contextId: identity.contextId, pageId: identity.pageId, frameId: identity.frameId, protocolFrameId: identity.protocolFrameId }
-    : { backend: identity.backend, scopeKind: identity.scopeKind, targetId: identity.targetId, sessionId: identity.sessionId, executionContextId: identity.executionContextId, frameId: identity.frameId };
+    : { backend: identity.backend, scopeKind: identity.scopeKind, targetId: identity.targetId, sessionId: identity.sessionId,
+      executionContextId: identity.executionContextId, frameId: identity.frameId, pageFrameId: identity.pageFrameId,
+      playwrightFrameId: identity.playwrightFrameId, parentFrameId: identity.parentFrameId };
   return createHash('sha256').update(JSON.stringify(canonical), 'utf8').digest('hex');
 }
 
-function validateLease(value: unknown, request: SyntheticFixtureRequest, driverId: string): SyntheticFixtureLease {
+/** Canonical digest used to bind a dynamically discovered concrete target into its attestation. */
+export function fixtureTargetSha256(target: SmokeTarget): string {
+  const canonical = target.scope.kind === 'PAGE'
+    ? { pageUrl: target.pageUrl, scope: { kind: 'PAGE' as const } }
+    : { pageUrl: target.pageUrl, scope: { kind: 'FRAME' as const, url: target.scope.url } };
+  return createHash('sha256').update(JSON.stringify(canonical), 'utf8').digest('hex');
+}
+
+function validateLease(value: unknown, request: SyntheticFixtureRequest, driverId: string, driverOwnership: FixtureOwnershipKind): SyntheticFixtureLease {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('FIXTURE_LEASE_INVALID');
   const lease = value as Partial<SyntheticFixtureLease>;
-  if (lease.schemaVersion !== 1 || lease.kind !== 'CDLD_SYNTHETIC_FIXTURE_LEASE' || lease.ownership !== 'CDLD_SYNTHETIC'
-    || lease.fixtureId !== request.fixtureId || lease.driverId !== driverId || typeof lease.leaseId !== 'string' || !idPattern.test(lease.leaseId)
-    || !lease.target || !targetEqual(lease.target, request.target) || !Array.isArray(lease.ownedResourceIds)
-    || lease.ownedResourceIds.length === 0 || lease.ownedResourceIds.some((id) => typeof id !== 'string' || !idPattern.test(id))
-    ) {
+  const keys = Object.keys(value).sort().join(',');
+  const commonValid = lease.schemaVersion === 1 && lease.fixtureId === request.fixtureId && lease.driverId === driverId
+    && typeof lease.leaseId === 'string' && idPattern.test(lease.leaseId)
+    && !!lease.target && targetEqual(lease.target, request.target) && Array.isArray(lease.ownedResourceIds);
+  const expectedKeys = 'driverId,fixtureId,kind,leaseId,ownedResourceIds,ownership,schemaVersion,target';
+  const syntheticValid = lease.kind === 'CDLD_SYNTHETIC_FIXTURE_LEASE' && lease.ownership === 'CDLD_SYNTHETIC'
+    && driverOwnership === 'CDLD_SYNTHETIC' && keys === expectedKeys && Array.isArray(lease.ownedResourceIds)
+    && lease.ownedResourceIds.length > 0 && lease.ownedResourceIds.every((id) => typeof id === 'string' && idPattern.test(id));
+  const externalValid = lease.kind === 'CDLD_EXTERNAL_FIXTURE_LEASE' && lease.ownership === 'HUMAN_MANAGED_EXTERNAL'
+    && driverOwnership === 'HUMAN_MANAGED_EXTERNAL' && keys === expectedKeys && Array.isArray(lease.ownedResourceIds)
+    && lease.ownedResourceIds.length === 0;
+  if (!commonValid || (!syntheticValid && !externalValid)) {
     throw new Error('FIXTURE_LEASE_INVALID');
   }
-  return Object.freeze({ ...lease, target: Object.freeze({ ...lease.target, scope: Object.freeze({ ...lease.target.scope }) }),
-    ownedResourceIds: Object.freeze([...lease.ownedResourceIds]) }) as SyntheticFixtureLease;
+  const validLease = lease as CdldSyntheticFixtureLease | HumanManagedExternalFixtureLease;
+  return Object.freeze({ ...validLease, target: Object.freeze({ ...validLease.target, scope: Object.freeze({ ...validLease.target.scope }) }),
+    ownedResourceIds: Object.freeze([...validLease.ownedResourceIds]) }) as SyntheticFixtureLease;
 }
 
 /** Creates a private append-only, per-run lifecycle journal. It never records URLs or resource IDs. */
@@ -229,8 +283,10 @@ export async function readFixtureLifecycleJournal(path: string): Promise<Fixture
     if (record.schemaVersion !== 1 || !runIdPattern.test(record.runId) || !idPattern.test(record.fixtureId) || !idPattern.test(record.driverId)
       || !Number.isSafeInteger(record.sequence) || record.sequence !== entries.length + 1
       || !['SETUP', 'VERIFY_OWNERSHIP', 'RESET', 'VERIFY_RESET', 'TARGET_BINDING', 'RUN', 'TEARDOWN', 'VERIFY_CLEANUP', 'BROWSER_RESOURCES'].includes(record.phase)
-      || !['NOT_STARTED', 'IN_PROGRESS', 'VERIFIED', 'FAILED', 'UNKNOWN'].includes(record.status)
-      || (record.ownership !== undefined && record.ownership !== 'CDLD_SYNTHETIC')
+      || !['NOT_STARTED', 'IN_PROGRESS', 'VERIFIED', 'FAILED', 'UNKNOWN', 'NOT_OWNED'].includes(record.status)
+      || (record.ownership !== undefined && record.ownership !== 'CDLD_SYNTHETIC' && record.ownership !== 'HUMAN_MANAGED_EXTERNAL')
+      || (record.status === 'NOT_OWNED' && (record.ownership !== 'HUMAN_MANAGED_EXTERNAL'
+        || !['RESET', 'TEARDOWN', 'VERIFY_CLEANUP'].includes(record.phase)))
       || (record.resourceCount !== undefined && (!Number.isSafeInteger(record.resourceCount) || record.resourceCount < 0))
       || (record.scopeKind !== undefined && record.scopeKind !== 'PAGE' && record.scopeKind !== 'FRAME')
       || (record.targetIdentitySha256 !== undefined && !/^[a-f0-9]{64}$/.test(record.targetIdentitySha256))
@@ -246,8 +302,11 @@ export async function readFixtureLifecycleJournal(path: string): Promise<Fixture
 export function fixtureCleanupStatusFromEvidence(entries: readonly FixtureLifecycleEvidence[]): FixtureCleanupStatus {
   const last = [...entries].reverse().find((entry) => entry.phase === 'VERIFY_CLEANUP');
   if (!last || last.status === 'IN_PROGRESS' || last.status === 'UNKNOWN') return 'UNKNOWN';
+  if (last.status === 'NOT_OWNED') return last.ownership === 'HUMAN_MANAGED_EXTERNAL' ? 'NOT_OWNED' : 'FAILED';
   return last.status === 'VERIFIED' ? 'VERIFIED' : 'FAILED';
 }
+
+function leaseOwnership(lease: SyntheticFixtureLease): FixtureOwnershipKind { return lease.ownership; }
 
 export class FixtureLifecycleController {
   private sequence = 0;
@@ -265,19 +324,47 @@ export class FixtureLifecycleController {
   private cleanupVerificationStatus: FixtureCleanupStatus = 'UNKNOWN';
   private interrupted = false;
   private journalUnavailable = false;
+  private boundRuntimeIdentity?: FixtureRuntimeTargetIdentity;
 
   constructor(
     private readonly options: { driver: SyntheticFixtureDriver; request: SyntheticFixtureRequest; runId: string; journal: FixtureLifecycleJournal;
       operationTimeoutMs?: number }
   ) {
     validId(options.request.fixtureId, 'fixtureId');
-    if (options.request.target.scope.kind !== 'PAGE') throw new Error('FIXTURE_LIFECYCLE_SCOPE_UNSUPPORTED');
     if (!runIdPattern.test(options.runId)) throw new Error('Fixture lifecycle runId is invalid');
-    if (!options.driver || !idPattern.test(options.driver.driverId)) throw new Error('Eligible synthetic fixture driver is required');
+    if (!options.driver || !idPattern.test(options.driver.driverId)
+      || (options.driver.ownership !== undefined && options.driver.ownership !== 'CDLD_SYNTHETIC' && options.driver.ownership !== 'HUMAN_MANAGED_EXTERNAL')) {
+      throw new Error('Eligible trusted fixture driver is required');
+    }
     if (options.operationTimeoutMs !== undefined && (!Number.isSafeInteger(options.operationTimeoutMs) || options.operationTimeoutMs < 1 || options.operationTimeoutMs > 120_000)) throw new Error('Fixture operation timeout is invalid');
   }
 
   get verifiedLease(): SyntheticFixtureLease | undefined { return this.prepared ? this.lease : undefined; }
+
+  /** Allows GAS discovery only after the trusted host's fixture ownership and reset checks passed. */
+  assertOwnershipPrepared(fixtureId: string): SyntheticFixtureLease {
+    if (!this.prepared || !this.lease || this.lease.fixtureId !== fixtureId
+      || this.ownershipStatus !== 'VERIFIED' || this.resetVerificationStatus !== 'VERIFIED') {
+      throw new Error('FIXTURE_PRECONDITIONS_NOT_VERIFIED');
+    }
+    return this.lease;
+  }
+
+  /** Allows a GAS adapter to dispatch only the exact runtime identity attested for this lease. */
+  assertGasTargetBinding(identity: FixtureRuntimeTargetIdentity): SyntheticFixtureLease {
+    if (!this.lease || this.targetBindingStatus !== 'VERIFIED' || !this.boundRuntimeIdentity
+      || identity.backend !== 'GAS_OOPIF' || identity.scopeKind !== 'FRAME'
+      || fixtureRuntimeIdentitySha256(identity) !== fixtureRuntimeIdentitySha256(this.boundRuntimeIdentity)) {
+      throw new Error('FIXTURE_TARGET_ATTESTATION_NOT_VERIFIED');
+    }
+    return this.lease;
+  }
+
+  assertGasTargetOperation(identity: FixtureRuntimeTargetIdentity): SyntheticFixtureLease {
+    const lease = this.assertGasTargetBinding(identity);
+    if (this.runStatus !== 'IN_PROGRESS') throw new Error('FIXTURE_PRECONDITIONS_NOT_VERIFIED');
+    return lease;
+  }
 
   private async record(phase: FixtureLifecyclePhase, status: FixturePhaseStatus, extra: Partial<FixtureLifecycleEvidence> = {}): Promise<void> {
     const sequence = this.sequence + 1;
@@ -299,8 +386,10 @@ export class FixtureLifecycleController {
       this.setupStatus = 'IN_PROGRESS';
       await this.record('SETUP', 'IN_PROGRESS');
       const candidate = await withTimeout('SETUP', this.options.operationTimeoutMs ?? 30_000, () => this.options.driver.setup(this.options.request));
-      this.lease = validateLease(candidate, this.options.request, this.options.driver.driverId);
-      await this.record('SETUP', 'VERIFIED', { ownership: 'CDLD_SYNTHETIC', resourceCount: this.lease.ownedResourceIds.length, scopeKind: this.lease.target.scope.kind });
+      const driverOwnership = this.options.driver.ownership ?? 'CDLD_SYNTHETIC';
+      this.lease = validateLease(candidate, this.options.request, this.options.driver.driverId, driverOwnership);
+      const ownership = leaseOwnership(this.lease);
+      await this.record('SETUP', 'VERIFIED', { ownership, resourceCount: this.lease.ownedResourceIds.length, scopeKind: this.lease.target.scope.kind });
       this.setupStatus = 'VERIFIED';
 
       activePhase = 'VERIFY_OWNERSHIP';
@@ -308,21 +397,26 @@ export class FixtureLifecycleController {
       await this.record('VERIFY_OWNERSHIP', 'IN_PROGRESS');
       const owned = await withTimeout('VERIFY_OWNERSHIP', this.options.operationTimeoutMs ?? 30_000, () => this.options.driver.verifyOwnership(this.lease!));
       if (!owned) throw new Error('FIXTURE_OWNERSHIP_NOT_VERIFIED');
-      await this.record('VERIFY_OWNERSHIP', 'VERIFIED', { ownership: 'CDLD_SYNTHETIC', resourceCount: this.lease.ownedResourceIds.length, scopeKind: this.lease.target.scope.kind });
+      await this.record('VERIFY_OWNERSHIP', 'VERIFIED', { ownership, resourceCount: this.lease.ownedResourceIds.length, scopeKind: this.lease.target.scope.kind });
       this.ownershipStatus = 'VERIFIED';
 
       activePhase = 'RESET';
-      this.resetStatus = 'IN_PROGRESS';
-      await this.record('RESET', 'IN_PROGRESS', { ownership: 'CDLD_SYNTHETIC', resourceCount: this.lease.ownedResourceIds.length });
-      await withTimeout('RESET', this.options.operationTimeoutMs ?? 30_000, () => this.options.driver.reset(this.lease!));
-      await this.record('RESET', 'VERIFIED', { ownership: 'CDLD_SYNTHETIC', resourceCount: this.lease.ownedResourceIds.length });
-      this.resetStatus = 'VERIFIED';
+      if (ownership === 'CDLD_SYNTHETIC') {
+        this.resetStatus = 'IN_PROGRESS';
+        await this.record('RESET', 'IN_PROGRESS', { ownership, resourceCount: this.lease.ownedResourceIds.length });
+        await withTimeout('RESET', this.options.operationTimeoutMs ?? 30_000, () => this.options.driver.reset(this.lease!));
+        await this.record('RESET', 'VERIFIED', { ownership, resourceCount: this.lease.ownedResourceIds.length });
+        this.resetStatus = 'VERIFIED';
+      } else {
+        this.resetStatus = 'NOT_OWNED';
+        await this.record('RESET', 'NOT_OWNED', { ownership, resourceCount: 0 });
+      }
 
       activePhase = 'VERIFY_RESET';
       this.resetVerificationStatus = 'IN_PROGRESS';
       await this.record('VERIFY_RESET', 'IN_PROGRESS');
       if (!await withTimeout('VERIFY_RESET', this.options.operationTimeoutMs ?? 30_000, () => this.options.driver.verifyReset(this.lease!))) throw new Error('FIXTURE_RESET_NOT_VERIFIED');
-      await this.record('VERIFY_RESET', 'VERIFIED', { ownership: 'CDLD_SYNTHETIC' });
+      await this.record('VERIFY_RESET', 'VERIFIED', { ownership });
       this.resetVerificationStatus = 'VERIFIED';
       this.prepared = true;
       return this.lease;
@@ -342,35 +436,48 @@ export class FixtureLifecycleController {
   }
 
   async bindTarget(actual: { fixtureId: string; target: SmokeTarget; runtimeIdentity: FixtureRuntimeTargetIdentity;
-    ownerVerification?: RunnerOwnedPageVerification; page?: object }): Promise<void> {
+    ownerVerification?: RunnerOwnedPageVerification; ownerIdentity?: RunnerOwnedPageIdentity; page?: object }): Promise<void> {
     if (!this.prepared || !this.lease || this.targetBindingStatus !== 'NOT_STARTED') throw new Error('FIXTURE_PRECONDITIONS_NOT_VERIFIED');
     this.targetBindingStatus = 'IN_PROGRESS';
-    await this.record('TARGET_BINDING', 'IN_PROGRESS', { ownership: 'CDLD_SYNTHETIC', scopeKind: actual.target.scope.kind });
-    if (actual.target.scope.kind !== 'PAGE') {
-      this.targetBindingStatus = 'FAILED';
-      await this.record('TARGET_BINDING', 'FAILED', { ownership: 'CDLD_SYNTHETIC', scopeKind: actual.target.scope.kind });
-      throw new Error('FIXTURE_LIFECYCLE_SCOPE_UNSUPPORTED');
-    }
+    const ownership = leaseOwnership(this.lease);
+    await this.record('TARGET_BINDING', 'IN_PROGRESS', { ownership, scopeKind: actual.target.scope.kind });
     if (!validateRuntimeIdentity(actual.runtimeIdentity)) {
       this.targetBindingStatus = 'FAILED';
-      await this.record('TARGET_BINDING', 'FAILED', { ownership: 'CDLD_SYNTHETIC', scopeKind: actual.target.scope.kind });
+      await this.record('TARGET_BINDING', 'FAILED', { ownership, scopeKind: actual.target.scope.kind });
       throw new Error('FIXTURE_TARGET_BINDING_MISMATCH');
     }
-    if (actual.runtimeIdentity.backend !== 'PLAYWRIGHT' || actual.runtimeIdentity.scopeKind !== 'PAGE') {
+    if (actual.runtimeIdentity.backend === 'GAS_OOPIF' && actual.runtimeIdentity.scopeKind !== 'FRAME') {
       this.targetBindingStatus = 'FAILED';
-      await this.record('TARGET_BINDING', 'FAILED', { ownership: 'CDLD_SYNTHETIC', scopeKind: actual.target.scope.kind });
+      await this.record('TARGET_BINDING', 'FAILED', { ownership, scopeKind: actual.target.scope.kind });
       throw new Error('FIXTURE_LIFECYCLE_SCOPE_UNSUPPORTED');
     }
-    if (actual.fixtureId !== this.lease.fixtureId || !targetEqual(actual.target, this.lease.target)) {
+    if (actual.runtimeIdentity.backend !== 'PLAYWRIGHT' && actual.runtimeIdentity.backend !== 'GAS_OOPIF') {
       this.targetBindingStatus = 'FAILED';
-      await this.record('TARGET_BINDING', 'FAILED', { ownership: 'CDLD_SYNTHETIC', scopeKind: actual.target.scope.kind });
+      await this.record('TARGET_BINDING', 'FAILED', { ownership, scopeKind: actual.target.scope.kind });
+      throw new Error('FIXTURE_LIFECYCLE_SCOPE_UNSUPPORTED');
+    }
+    if (actual.runtimeIdentity.scopeKind !== actual.target.scope.kind) {
+      this.targetBindingStatus = 'FAILED';
+      await this.record('TARGET_BINDING', 'FAILED', { ownership, scopeKind: actual.target.scope.kind });
       throw new Error('FIXTURE_TARGET_BINDING_MISMATCH');
     }
-    const ownerVerified = actual.ownerVerification && actual.page && consumeRunnerOwnedPageVerification(
-      actual.ownerVerification, this.lease.leaseId, actual.page, actual.runtimeIdentity as RunnerOwnedPageIdentity);
+    const dynamicGasFrame = this.lease.target.scope.kind === 'PAGE' && actual.target.scope.kind === 'FRAME'
+      && this.options.driver.gasFrameResolution === 'DIRECT_CHILD_OF_AUTHORIZED_PAGE'
+      && this.lease.ownership === 'HUMAN_MANAGED_EXTERNAL' && actual.runtimeIdentity.backend === 'GAS_OOPIF'
+      && actual.runtimeIdentity.scopeKind === 'FRAME' && actual.target.pageUrl === this.lease.target.pageUrl
+      && isEligibleGasHtmlServiceFrameUrl(actual.target.scope.url);
+    if (actual.fixtureId !== this.lease.fixtureId || (!targetEqual(actual.target, this.lease.target) && !dynamicGasFrame)) {
+      this.targetBindingStatus = 'FAILED';
+      await this.record('TARGET_BINDING', 'FAILED', { ownership, scopeKind: actual.target.scope.kind });
+      throw new Error('FIXTURE_TARGET_BINDING_MISMATCH');
+    }
+    const ownerIdentity = actual.ownerIdentity ?? (actual.runtimeIdentity.backend === 'PLAYWRIGHT' && actual.runtimeIdentity.scopeKind === 'PAGE'
+      ? actual.runtimeIdentity : undefined);
+    const ownerVerified = actual.ownerVerification && actual.page && ownerIdentity && consumeRunnerOwnedPageVerification(
+      actual.ownerVerification, this.lease.leaseId, actual.page, ownerIdentity);
     if (!ownerVerified) {
       this.targetBindingStatus = 'FAILED';
-      await this.record('TARGET_BINDING', 'FAILED', { ownership: 'CDLD_SYNTHETIC', scopeKind: actual.target.scope.kind });
+      await this.record('TARGET_BINDING', 'FAILED', { ownership, scopeKind: actual.target.scope.kind });
       throw new Error('FIXTURE_TARGET_OWNER_RECEIPT_NOT_VERIFIED');
     }
     const identityHash = fixtureRuntimeIdentitySha256(actual.runtimeIdentity);
@@ -378,13 +485,13 @@ export class FixtureLifecycleController {
     let attestation: FixtureTargetAttestation | null;
     try {
       attestation = await withTimeout('TARGET_BINDING', this.options.operationTimeoutMs ?? 30_000,
-        () => this.options.driver.attestTargetBinding(this.lease!, actual.runtimeIdentity, challenge));
+        () => this.options.driver.attestTargetBinding(this.lease!, actual.runtimeIdentity, challenge, actual.target));
     } catch (error) {
       const timedOut = error instanceof FixtureOperationTimeoutError;
       const status: FixturePhaseStatus = timedOut ? 'UNKNOWN' : 'FAILED';
       if (timedOut) this.interrupted = true;
       this.targetBindingStatus = status;
-      try { await this.record('TARGET_BINDING', status, { ownership: 'CDLD_SYNTHETIC', scopeKind: actual.target.scope.kind }); }
+      try { await this.record('TARGET_BINDING', status, { ownership, scopeKind: actual.target.scope.kind }); }
       catch { /* Journal failure cannot authorize RUN or turn failed evidence into success. */ }
       if (timedOut) throw error;
       throw new Error('FIXTURE_TARGET_ATTESTATION_NOT_VERIFIED', { cause: error });
@@ -394,25 +501,27 @@ export class FixtureLifecycleController {
       || attestation.challenge !== challenge
       || typeof attestation.attestationId !== 'string' || !idPattern.test(attestation.attestationId)
       || typeof attestation.runtimeIdentitySha256 !== 'string' || !/^[a-f0-9]{64}$/.test(attestation.runtimeIdentitySha256)
-      || attestation.runtimeIdentitySha256 !== identityHash) {
+      || attestation.runtimeIdentitySha256 !== identityHash
+      || (dynamicGasFrame && attestation.resolvedTargetSha256 !== fixtureTargetSha256(actual.target))) {
       this.targetBindingStatus = 'FAILED';
-      await this.record('TARGET_BINDING', 'FAILED', { ownership: 'CDLD_SYNTHETIC', scopeKind: actual.target.scope.kind });
+      await this.record('TARGET_BINDING', 'FAILED', { ownership, scopeKind: actual.target.scope.kind });
       throw new Error('FIXTURE_TARGET_ATTESTATION_NOT_VERIFIED');
     }
     this.targetBindingStatus = 'VERIFIED';
-    await this.record('TARGET_BINDING', 'VERIFIED', { ownership: 'CDLD_SYNTHETIC', scopeKind: actual.target.scope.kind, targetIdentitySha256: identityHash });
+    this.boundRuntimeIdentity = actual.runtimeIdentity;
+    await this.record('TARGET_BINDING', 'VERIFIED', { ownership, scopeKind: actual.target.scope.kind, targetIdentitySha256: identityHash });
   }
 
   async startRun(): Promise<void> {
     if (!this.prepared || this.targetBindingStatus !== 'VERIFIED' || this.runStatus !== 'NOT_STARTED') throw new Error('FIXTURE_PRECONDITIONS_NOT_VERIFIED');
     this.runStatus = 'IN_PROGRESS';
-    await this.record('RUN', 'IN_PROGRESS', { ownership: 'CDLD_SYNTHETIC' });
+    await this.record('RUN', 'IN_PROGRESS', { ownership: this.lease ? leaseOwnership(this.lease) : undefined });
   }
 
   async finishRun(outcome: 'PASS' | 'FAIL' | 'UNKNOWN'): Promise<void> {
     if (this.runStatus !== 'IN_PROGRESS') throw new Error('FIXTURE_RUN_NOT_STARTED');
     this.runStatus = outcome === 'PASS' ? 'VERIFIED' : outcome === 'FAIL' ? 'FAILED' : 'UNKNOWN';
-    await this.record('RUN', this.runStatus, { ownership: 'CDLD_SYNTHETIC' });
+    await this.record('RUN', this.runStatus, { ownership: this.lease ? leaseOwnership(this.lease) : undefined });
   }
 
   async finish(browserResourceClosureStatus: 'VERIFIED' | 'FAILED'): Promise<FixtureLifecycleSummary> {
@@ -421,7 +530,16 @@ export class FixtureLifecycleController {
     try { await this.record('BROWSER_RESOURCES', browserResourceClosureStatus); }
     catch { this.browserResourceClosureStatus = 'UNKNOWN'; }
 
-    if (this.lease && this.ownershipStatus === 'VERIFIED' && !this.interrupted) {
+    if (this.lease?.ownership === 'HUMAN_MANAGED_EXTERNAL') {
+      // The remote deployment belongs to the Human. CDLD records that it is
+      // outside this lease and never calls driver teardown/cleanup for it.
+      this.teardownStatus = 'NOT_OWNED';
+      this.cleanupVerificationStatus = 'NOT_OWNED';
+      try {
+        await this.record('TEARDOWN', 'NOT_OWNED', { ownership: 'HUMAN_MANAGED_EXTERNAL', resourceCount: 0 });
+        await this.record('VERIFY_CLEANUP', 'NOT_OWNED', { ownership: 'HUMAN_MANAGED_EXTERNAL', resourceCount: 0 });
+      } catch { this.teardownStatus = 'UNKNOWN'; this.cleanupVerificationStatus = 'UNKNOWN'; }
+    } else if (this.lease && this.ownershipStatus === 'VERIFIED' && !this.interrupted) {
       try {
         this.teardownStatus = 'IN_PROGRESS';
         await this.record('TEARDOWN', 'IN_PROGRESS', { ownership: 'CDLD_SYNTHETIC', resourceCount: this.lease.ownedResourceIds.length });
@@ -457,10 +575,13 @@ export class FixtureLifecycleController {
       } catch { /* An unwritable journal cannot turn unknown cleanup into success. */ }
     }
 
+    const externalLease = this.lease?.ownership === 'HUMAN_MANAGED_EXTERNAL';
     const requiredStatuses = [this.setupStatus, this.ownershipStatus, this.resetStatus, this.resetVerificationStatus,
       this.targetBindingStatus, this.runStatus, this.browserResourceClosureStatus, this.teardownStatus];
+    const statusesSatisfied = requiredStatuses.every((status) => status === 'VERIFIED' || (externalLease && status === 'NOT_OWNED'));
+    const cleanupSatisfied = this.cleanupVerificationStatus === 'VERIFIED' || (externalLease && this.cleanupVerificationStatus === 'NOT_OWNED');
     const overallStatus = requiredStatuses.includes('FAILED') || this.cleanupVerificationStatus === 'FAILED' ? 'FAIL'
-      : requiredStatuses.every((status) => status === 'VERIFIED') && this.cleanupVerificationStatus === 'VERIFIED' ? 'PASS' : 'UNKNOWN';
+      : statusesSatisfied && cleanupSatisfied ? 'PASS' : 'UNKNOWN';
     this.finished = { schemaVersion: 1, runId: this.options.runId, fixtureId: this.options.request.fixtureId,
       driverId: this.options.driver.driverId, setupStatus: this.setupStatus, ownershipStatus: this.ownershipStatus,
       resetStatus: this.resetStatus, resetVerificationStatus: this.resetVerificationStatus,

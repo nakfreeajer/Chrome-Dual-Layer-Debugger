@@ -200,19 +200,74 @@ test('failed-launch cleanup diagnostic is bounded and preserves fail-closed erro
   let removalAttempts = 0;
   const f = setup({
     async fetchVersion() { throw new Error('private version failure'); },
-    async removeProfile(path: string) { removalAttempts += 1; throw new Error(`private cleanup failure ${path}`); }
+    async removeProfile(path: string) {
+      removalAttempts += 1;
+      throw Object.assign(new Error(`private cleanup failure ${path}`), {
+        code: 'EBUSY', errno: -16, syscall: 'rmdir', path
+      });
+    }
   });
   await assert.rejects(launchOwnedBrowserWithPlatformForTests(f.platform, 5), (error: unknown) => {
     assert.ok(error instanceof Error);
     assert.equal(error.message, 'OWNED_BROWSER_LAUNCH_FAILED_CLEANUP_UNKNOWN');
     const diagnostic = getOwnedBrowserStartupDiagnostic(error);
-    assert.deepEqual(diagnostic, { stage: 'FAILED_LAUNCH_CLEANUP', reason: 'CLEANUP_UNVERIFIED' });
+    assert.deepEqual(diagnostic, {
+      stage: 'FAILED_LAUNCH_CLEANUP', reason: 'CLEANUP_UNVERIFIED',
+      originalStartupDiagnostic: {
+        stage: 'STARTUP_DEADLINE', reason: 'NO_RELIABLE_FAILURE_STAGE',
+        lastObservedFailure: { stage: 'VERSION_ENDPOINT', reason: 'UNAVAILABLE', observation: 'LAST_RETRY_ONLY' }
+      },
+      failedLaunchCleanup: {
+        processStatus: 'VERIFIED', profileStatus: 'FAILED', endpointStatus: 'VERIFIED', overallStatus: 'FAILED',
+        profileDiagnostic: { stage: 'profile_remove', cause: 'filesystem_error', code: 'EBUSY', errno: -16, syscall: 'rmdir' }
+      }
+    });
     assert.equal(JSON.stringify(diagnostic).includes('private'), false);
     assert.equal(JSON.stringify(diagnostic).includes(f.state.profilePath ?? 'missing-profile'), false);
     return true;
   });
   assert.equal(f.calls.killed, 1);
   assert.equal(removalAttempts, 1);
+  await rm(f.state.profilePath!, { recursive: true, force: true });
+});
+
+test('failed-launch cleanup records unknown endpoint when no valid owned port was observed', async () => {
+  const f = setup({
+    async readPortFile() { throw new Error('unavailable'); },
+    async removeProfile(path: string) { f.calls.removedProfiles.push(path); await rm(path, { recursive: true, force: true }); }
+  });
+  await assert.rejects(launchOwnedBrowserWithPlatformForTests(f.platform, 5), (error: unknown) => {
+    assert.ok(error instanceof Error);
+    const diagnostic = getOwnedBrowserStartupDiagnostic(error);
+    assert.equal(error.message, 'OWNED_BROWSER_LAUNCH_FAILED_CLEANUP_UNKNOWN');
+    assert.deepEqual(diagnostic?.failedLaunchCleanup, {
+      processStatus: 'VERIFIED', profileStatus: 'VERIFIED', endpointStatus: 'UNKNOWN', overallStatus: 'UNKNOWN'
+    });
+    assert.deepEqual(diagnostic?.originalStartupDiagnostic, {
+      stage: 'STARTUP_DEADLINE', reason: 'NO_RELIABLE_FAILURE_STAGE',
+      lastObservedFailure: { stage: 'PORT_FILE_READ', reason: 'UNAVAILABLE', observation: 'LAST_RETRY_ONLY' }
+    });
+    return true;
+  });
+  assert.equal(f.calls.killed, 1);
+  assert.deepEqual(f.calls.removedProfiles, [f.state.profilePath]);
+  await assert.rejects(access(f.state.profilePath!));
+});
+
+test('failed-launch cleanup never removes the profile when the exact child does not exit', async () => {
+  const f = setup();
+  f.child.kill = () => { f.calls.killed += 1; return true; };
+  await assert.rejects(launchOwnedBrowserWithPlatformForTests(f.platform, -1), (error: unknown) => {
+    assert.ok(error instanceof Error);
+    const diagnostic = getOwnedBrowserStartupDiagnostic(error);
+    assert.deepEqual(diagnostic?.failedLaunchCleanup, {
+      processStatus: 'FAILED', profileStatus: 'UNKNOWN', endpointStatus: 'UNKNOWN', overallStatus: 'FAILED'
+    });
+    return true;
+  });
+  assert.equal(f.calls.killed, 2);
+  assert.deepEqual(f.calls.removedProfiles, []);
+  await rm(f.state.profilePath!, { recursive: true, force: true });
 });
 
 test('endpoint mismatch and a port claimed by another listener never create a lease', async (t) => {

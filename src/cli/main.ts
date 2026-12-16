@@ -28,11 +28,18 @@ import { normalizeRegressionOutcome, runRegressionSuite } from '../testing/Regre
 import { validateTestAuthorization } from '../testing/ActionContract.js';
 import type { ActionBackend } from '../testing/ActionContract.js';
 import { runDiscoveryContractCli } from './DiscoveryContract.js';
+import { validateLoopbackTestEndpoint } from '../core/TestSafetyBoundary.js';
 
 const MAX_V1_OBSERVATION_MS = 300_000;
 
 export const SMOKE_CLI_CONTRACT = Object.freeze({
   contractId: 'cdld.smoke-cli',
+  contractVersion: 1
+} as const);
+
+/** Programmatic trusted-host boundary; fixture driver objects are never loaded from CLI input. */
+export const TRUSTED_CONSUMER_CONTRACT = Object.freeze({
+  contractId: 'cdld.trusted-consumer',
   contractVersion: 1
 } as const);
 
@@ -200,9 +207,7 @@ export function parseMonkeyCliOptions(args: string[]): MonkeyCliOptions {
   const backend = values.get('--backend');
   if (backend !== 'PLAYWRIGHT' && backend !== 'GAS_OOPIF') throw new Error('--backend must be PLAYWRIGHT or GAS_OOPIF');
   const endpoint = values.get('--endpoint')!;
-  let parsedEndpoint: URL;
-  try { parsedEndpoint = new URL(endpoint); } catch { throw new Error('--endpoint must be an absolute HTTP(S) URL'); }
-  if (!['http:', 'https:'].includes(parsedEndpoint.protocol) || parsedEndpoint.username || parsedEndpoint.password) throw new Error('--endpoint must be an HTTP(S) URL without credentials');
+  try { validateLoopbackTestEndpoint(endpoint); } catch { throw new Error('--endpoint must be a credential-free loopback HTTP(S) URL for TEST'); }
   const approvalReference = values.get('--approval-reference')!;
   if (!approvalReference.trim() || approvalReference.length > 512 || approvalReference.includes('\0')) throw new Error('--approval-reference must be non-empty and bounded');
   if (syntheticFailureDetails && !values.has('--failure-artifact')) throw new Error('--synthetic-failure-details requires --failure-artifact');
@@ -382,9 +387,7 @@ export function parseSmokeCliOptions(args: string[]): SmokeCliOptions {
   const backend = values.get('--backend');
   if (backend !== 'PLAYWRIGHT' && backend !== 'GAS_OOPIF') throw new Error('--backend must be PLAYWRIGHT or GAS_OOPIF');
   const endpoint = values.get('--endpoint')!;
-  let parsedEndpoint: URL;
-  try { parsedEndpoint = new URL(endpoint); } catch { throw new Error('--endpoint must be an absolute HTTP(S) URL'); }
-  if (!['http:', 'https:'].includes(parsedEndpoint.protocol) || parsedEndpoint.username || parsedEndpoint.password) throw new Error('--endpoint must be an HTTP(S) URL without credentials');
+  try { validateLoopbackTestEndpoint(endpoint); } catch { throw new Error('--endpoint must be a credential-free loopback HTTP(S) URL for TEST'); }
   const approvalReference = values.get('--approval-reference')!;
   if (!approvalReference.trim() || approvalReference.length > 512 || approvalReference.includes('\0')) throw new Error('--approval-reference must be non-empty and bounded');
   if (syntheticFailureDetails && !values.has('--failure-artifact')) throw new Error('--synthetic-failure-details requires --failure-artifact');
@@ -401,8 +404,9 @@ export function parseSmokeCliOptions(args: string[]): SmokeCliOptions {
 
 export interface SmokeCliDependencies {
   readScenarioFile(path: string): Promise<unknown>;
-  openSession(options: { endpoint: string; backend: TestingBackendId; approvalReference: string; scenario: SmokeScenario; fixtureLifecycle?: { driver: SyntheticFixtureDriver; runId: string; journal?: FixtureLifecycleJournal } }): Promise<Pick<TestPageSession, 'backend' | 'authorization' | 'close'> & Partial<Pick<TestPageSession, 'captureFailureDiagnostics' | 'beginFixtureRun' | 'finishFixtureRun'>>>;
+  openSession(options: { endpoint: string; backend: TestingBackendId; approvalReference: string; scenario: SmokeScenario; trustedFixtureId?: string; fixtureLifecycle?: { driver: SyntheticFixtureDriver; runId: string; journal?: FixtureLifecycleJournal } }): Promise<Pick<TestPageSession, 'backend' | 'authorization' | 'close'> & Partial<Pick<TestPageSession, 'resolvedTarget' | 'assertTargetEnvelope' | 'captureFailureDiagnostics' | 'beginFixtureRun' | 'finishFixtureRun'>>>;
   fixtureDriver?: SyntheticFixtureDriver;
+  trustedFixtureId?: string;
   writeTimeline(path: string, timeline: Timeline): Promise<void>;
   writeOutput(line: string): void;
   createTimeline(): Timeline;
@@ -430,9 +434,13 @@ export async function runSmokeCli(args: string[], dependencies: SmokeCliDependen
   if (options.failureArtifactPath && options.syntheticFailureDetails) await validateScreenshotDestination(options.failureArtifactPath, timeline.runId);
   const session = await dependencies.openSession({
     endpoint: options.endpoint, backend: options.backend, approvalReference: options.approvalReference, scenario,
+    ...(dependencies.trustedFixtureId ? { trustedFixtureId: dependencies.trustedFixtureId } : {}),
     ...(options.fixtureLifecycle ? { fixtureLifecycle: { driver: dependencies.fixtureDriver!, runId: timeline.runId } } : {})
   });
   let result: SmokeScenarioResult | undefined;
+  const executionScenario: SmokeScenario = session.resolvedTarget
+    ? { ...scenario, target: session.resolvedTarget }
+    : scenario;
   let failureDiagnostic: FailureDiagnosticResult | undefined;
   let failureArtifactStatus: string | undefined;
   let fixtureLifecycleSummary: FixtureLifecycleSummary | undefined;
@@ -446,14 +454,15 @@ export async function runSmokeCli(args: string[], dependencies: SmokeCliDependen
       try { await session.beginFixtureRun!(); fixtureRunStarted = true; }
       catch (error) { fixtureLifecycleUnknown = true; throw error; }
     }
-    result = await runSmokeScenario({ backend: session.backend, scenario, timeline, authorization: session.authorization });
+    result = await runSmokeScenario({ backend: session.backend, scenario: executionScenario, timeline, authorization: session.authorization,
+      ...(session.assertTargetEnvelope ? { assertTargetEnvelope: () => session.assertTargetEnvelope!() } : {}) });
     if (fixtureRunStarted) {
       fixtureRunFinalized = true;
       try { await session.finishFixtureRun!(result.status === 'PASS' ? 'PASS' : 'FAIL'); }
       catch (error) { fixtureLifecycleUnknown = true; throw error; }
     }
     if (result.status === 'FAIL' && options.failureArtifactPath) {
-      const failed = scenario.steps.find((step) => step.stepId === result!.failedStepId);
+      const failed = executionScenario.steps.find((step) => step.stepId === result!.failedStepId);
       const stepResult = result.stepResults.find((entry) => entry.stepId === result!.failedStepId);
       const refs = failureRefs(timeline, result.runId, result.failedStepId, false);
       try { failureDiagnostic = session.captureFailureDiagnostics
@@ -462,8 +471,8 @@ export async function runSmokeCli(args: string[], dependencies: SmokeCliDependen
       catch { failureDiagnostic = { dom: { status: 'ERROR' }, runtime: { status: 'ERROR' }, screenshot: { status: options.syntheticFailureDetails ? 'ERROR' : 'NOT_REQUESTED' } }; }
       const artifact = buildFailureArtifact({ timeline, backend: options.backend, runnerKind: 'SMOKE', scenarioId: scenario.scenarioId,
         stepId: result.failedStepId, operation: failed?.operation, predicate: failed?.kind === 'assert' ? failed.predicate : undefined,
-        errorCode: stepResult?.errorCode, target: { scopeKind: scenario.target.scope.kind, targetId: session.authorization.targetId,
-          pageUrl: scenario.target.pageUrl, ...(scenario.target.scope.kind === 'FRAME' ? { scopeUrl: scenario.target.scope.url } : {}) }, refs,
+        errorCode: stepResult?.errorCode, target: { scopeKind: executionScenario.target.scope.kind, targetId: session.authorization.targetId,
+          pageUrl: executionScenario.target.pageUrl, ...(executionScenario.target.scope.kind === 'FRAME' ? { scopeUrl: executionScenario.target.scope.url } : {}) }, refs,
         actual: failed?.kind === 'assert' ? stepResult?.value : undefined,
         expected: failed?.kind === 'assert' ? failed.expected : undefined, selector: failed?.selector,
         syntheticDetails: options.syntheticFailureDetails, diagnostics: safeDiagnosticMetadata(failureDiagnostic) });
@@ -505,6 +514,76 @@ export async function runSmokeCli(args: string[], dependencies: SmokeCliDependen
   };
   dependencies.writeOutput(JSON.stringify(output));
   return result.status === 'PASS' && (!options.fixtureLifecycle || fixtureLifecycleSummary?.overallStatus === 'PASS') ? 0 : 2;
+}
+
+export interface TrustedConsumerSmokeRequest {
+  backend: TestingBackendId;
+  endpoint: string;
+  approvalReference: string;
+  fixtureId: string;
+  scenario: SmokeScenario;
+  timelinePath: string;
+  fixtureDriver: SyntheticFixtureDriver;
+}
+
+/** Consumer request for one readText assertion; backend selection stays inside CDLD. */
+export interface CdldConsumerSmokeRequest extends Omit<TrustedConsumerSmokeRequest, 'backend'> {}
+
+export interface TrustedConsumerSmokeResult {
+  contractId: typeof TRUSTED_CONSUMER_CONTRACT.contractId;
+  contractVersion: typeof TRUSTED_CONSUMER_CONTRACT.contractVersion;
+  exitCode: number;
+  result?: Record<string, unknown>;
+}
+
+/**
+ * Prepares the narrow unified consumer request without exposing backend choice.
+ * The parent URL follows the project mode rule: Apps Script /macros URLs need
+ * the GAS/OOPIF path; ordinary pages use Playwright. Runtime target binding
+ * and authorization remain enforced by TestPageSession and GasAdapter.
+ */
+export function prepareCdldConsumerSmokeRequest(request: CdldConsumerSmokeRequest): TrustedConsumerSmokeRequest {
+  if (!request || typeof request !== 'object' || Array.isArray(request)
+    || Object.keys(request).some((key) => !['endpoint', 'approvalReference', 'fixtureId', 'scenario', 'timelinePath', 'fixtureDriver'].includes(key))) {
+    throw new Error('CDLD_CONSUMER_REQUEST_UNSUPPORTED');
+  }
+  const scenario = parseSmokeScenario(request.scenario);
+  if (scenario.steps.length !== 1 || scenario.steps[0].kind !== 'assert'
+    || scenario.steps[0].operation !== 'readText' || scenario.steps[0].predicate !== 'equals') {
+    throw new Error('CDLD_CONSUMER_READ_TEXT_EQUALITY_ONLY');
+  }
+  const backend: TestingBackendId = scenario.target.pageUrl.startsWith('https://script.google.com/macros/')
+    ? 'GAS_OOPIF' : 'PLAYWRIGHT';
+  return { ...request, backend, scenario };
+}
+
+/** Stable unified CDLD consumer path; callers supply a target and assertion, never a backend. */
+export async function runCdldConsumerSmoke(request: CdldConsumerSmokeRequest): Promise<TrustedConsumerSmokeResult> {
+  return runTrustedConsumerSmoke(prepareCdldConsumerSmokeRequest(request));
+}
+
+/**
+ * Runs the existing smoke contract with a trusted-host supplied fixture driver.
+ * GAS_OOPIF TEST is supported only for an independently attested FRAME identity; the audit label is not authorization.
+ */
+export async function runTrustedConsumerSmoke(request: TrustedConsumerSmokeRequest): Promise<TrustedConsumerSmokeResult> {
+  if (typeof request.fixtureId !== 'string' || !request.fixtureId.trim() || request.fixtureId.length > 256 || request.fixtureId.includes('\0')) {
+    throw new Error('TEST_FIXTURE_ID_INVALID');
+  }
+  const scenario = parseSmokeScenario(request.scenario);
+  let output: Record<string, unknown> | undefined;
+  const exitCode = await runSmokeCli([
+    '--scenario', '__trusted_consumer_memory_scenario__', '--backend', request.backend,
+    '--endpoint', request.endpoint, '--approval-reference', request.approvalReference,
+    '--timeline', request.timelinePath, '--fixture-lifecycle'
+  ], {
+    ...defaultSmokeCliDependencies,
+    fixtureDriver: request.fixtureDriver,
+    trustedFixtureId: request.fixtureId,
+    async readScenarioFile() { return scenario; },
+    writeOutput(line) { output = JSON.parse(line) as Record<string, unknown>; }
+  });
+  return { ...TRUSTED_CONSUMER_CONTRACT, exitCode, ...(output ? { result: output } : {}) };
 }
 
 function printGasEvidence(gas: GasDiscoveryResult, pages: Parameters<typeof mapCrossLayerIdentities>[0]): void {
@@ -663,9 +742,7 @@ export function parseRegressionSuiteCliOptions(args: string[]): RegressionSuiteC
   const backend = values.get('--backend');
   if (backend !== 'PLAYWRIGHT' && backend !== 'GAS_OOPIF') throw new Error('--backend must be PLAYWRIGHT or GAS_OOPIF');
   const endpoint = values.get('--endpoint')!;
-  let parsedEndpoint: URL;
-  try { parsedEndpoint = new URL(endpoint); } catch { throw new Error('--endpoint must be an absolute HTTP(S) URL'); }
-  if (!['http:', 'https:'].includes(parsedEndpoint.protocol) || parsedEndpoint.username || parsedEndpoint.password) throw new Error('--endpoint must be an HTTP(S) URL without credentials');
+  try { validateLoopbackTestEndpoint(endpoint); } catch { throw new Error('--endpoint must be a credential-free loopback HTTP(S) URL for TEST'); }
   const approvalReference = values.get('--approval-reference')!;
   if (!approvalReference.trim() || approvalReference.length > 512 || approvalReference.includes('\0')) throw new Error('--approval-reference must be non-empty and bounded');
   return { command, suitePath: values.get('--suite')!, backend, endpoint, approvalReference,
@@ -782,7 +859,8 @@ export async function runRegressionSuiteCli(args: string[], dependencies: Regres
       }
       await session.assertTargetEnvelope();
       if (testCase.kind === 'SMOKE') {
-        const result = await runSmokeScenario({ backend: session.backend, scenario: testCase.scenario, timeline, authorization: session.authorization });
+        const result = await runSmokeScenario({ backend: session.backend, scenario: testCase.scenario, timeline, authorization: session.authorization,
+          assertTargetEnvelope: () => session!.assertTargetEnvelope() });
         actual = normalizeRegressionOutcome(testCase, result);
       } else {
         const plan = generateExploratoryPlan(testCase.profile, testCase.seed);

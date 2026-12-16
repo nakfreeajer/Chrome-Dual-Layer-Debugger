@@ -32,6 +32,8 @@ export interface OwnedBrowserStartupDiagnostic {
     readonly reason: OwnedBrowserStartupDiagnosticReason;
     readonly observation: 'LAST_RETRY_ONLY';
   };
+  readonly originalStartupDiagnostic?: Pick<OwnedBrowserStartupDiagnostic, 'stage' | 'reason' | 'lastObservedFailure'> | null;
+  readonly failedLaunchCleanup?: Pick<OwnedBrowserCleanupResult, 'processStatus' | 'profileStatus' | 'endpointStatus' | 'overallStatus' | 'profileDiagnostic'>;
 }
 
 export interface OwnedProfileCleanupDiagnostic {
@@ -101,7 +103,22 @@ function startupDiagnosticError(
   const frozen = Object.freeze({
     stage: diagnostic.stage,
     reason: diagnostic.reason,
-    ...(lastObservedFailure ? { lastObservedFailure } : {})
+    ...(lastObservedFailure ? { lastObservedFailure } : {}),
+    ...(diagnostic.originalStartupDiagnostic !== undefined
+      ? { originalStartupDiagnostic: diagnostic.originalStartupDiagnostic === null ? null : Object.freeze({
+        stage: diagnostic.originalStartupDiagnostic.stage,
+        reason: diagnostic.originalStartupDiagnostic.reason,
+        ...(diagnostic.originalStartupDiagnostic.lastObservedFailure
+          ? { lastObservedFailure: Object.freeze({ ...diagnostic.originalStartupDiagnostic.lastObservedFailure }) } : {})
+      }) } : {}),
+    ...(diagnostic.failedLaunchCleanup ? { failedLaunchCleanup: Object.freeze({
+      processStatus: diagnostic.failedLaunchCleanup.processStatus,
+      profileStatus: diagnostic.failedLaunchCleanup.profileStatus,
+      endpointStatus: diagnostic.failedLaunchCleanup.endpointStatus,
+      overallStatus: diagnostic.failedLaunchCleanup.overallStatus,
+      ...(diagnostic.failedLaunchCleanup.profileDiagnostic
+        ? { profileDiagnostic: Object.freeze({ ...diagnostic.failedLaunchCleanup.profileDiagnostic }) } : {})
+    }) } : {})
   });
   Object.defineProperty(error, 'startupDiagnostic', { value: frozen, enumerable: true, writable: false, configurable: false });
   return error;
@@ -320,8 +337,19 @@ async function closeOwnedState(state: LeaseState): Promise<OwnedBrowserCleanupRe
     ...(profileDiagnostic ? { profileDiagnostic } : {}) };
 }
 
-async function cleanupFailedLaunch(platform: OwnedBrowserPlatform, profilePath: string, process?: ChildHandle): Promise<boolean> {
-  let processExited = !process || process.exitCode !== null || process.signalCode !== null;
+async function cleanupFailedLaunch(platform: OwnedBrowserPlatform, profilePath: string, process?: ChildHandle): Promise<OwnedBrowserCleanupResult> {
+  let processStatus: OwnedResourceStatus = !process || process.exitCode !== null || process.signalCode !== null ? 'VERIFIED' : 'UNKNOWN';
+  let profileStatus: OwnedResourceStatus = 'UNKNOWN';
+  let endpointStatus: OwnedResourceStatus = process ? 'UNKNOWN' : 'VERIFIED';
+  let profileDiagnostic: OwnedProfileCleanupDiagnostic | undefined;
+  let ownedPort: number | undefined;
+  if (process) {
+    try {
+      const portFile = parsePortFile(await platform.readPortFile(profilePath));
+      ownedPort = portFile.port;
+    } catch { /* A missing/invalid port file is retained as UNKNOWN, never treated as released. */ }
+  }
+  let processExited = processStatus === 'VERIFIED';
   if (process && !processExited) {
     try {
       process.kill('SIGTERM');
@@ -351,13 +379,27 @@ async function cleanupFailedLaunch(platform: OwnedBrowserPlatform, profilePath: 
         }
       }
     } catch { /* Failed launch cleanup is best effort and is not reported as a lease. */ }
+    processStatus = processExited ? 'VERIFIED' : 'FAILED';
   }
-  if (!processExited) return false;
+  if (!processExited) return { processStatus, profileStatus, endpointStatus,
+    overallStatus: combinedStatus([processStatus, profileStatus, endpointStatus]) };
+  if (process && ownedPort !== undefined) {
+    try { endpointStatus = await platform.verifyPortReleased(ownedPort) ? 'VERIFIED' : 'FAILED'; }
+    catch { endpointStatus = 'UNKNOWN'; }
+  }
   try {
     validateProfilePath(profilePath);
     await platform.removeProfile(profilePath);
-    return (await verifyProfileRemoved(profilePath, (path) => platform.accessProfile(path))).status === 'VERIFIED';
-  } catch { return false; }
+    const verification = await verifyProfileRemoved(profilePath, (path) => platform.accessProfile(path));
+    profileStatus = verification.status;
+    profileDiagnostic = verification.diagnostic;
+  } catch (error) {
+    profileStatus = 'FAILED';
+    profileDiagnostic = profileErrorDiagnostic('profile_remove', Object.keys(safeNodeErrorFields(error)).length > 0 ? 'filesystem_error' : 'unknown', error);
+  }
+  return { processStatus, profileStatus, endpointStatus,
+    overallStatus: combinedStatus([processStatus, profileStatus, endpointStatus]),
+    ...(profileDiagnostic ? { profileDiagnostic } : {}) };
 }
 
 async function waitForReady(state: LeaseState, startupTimeoutMs: number): Promise<void> {
@@ -460,9 +502,11 @@ async function launchOwnedBrowserWithPlatform(platform: OwnedBrowserPlatform, st
     return new OwnedBrowserLeaseImpl(state);
   } catch (error) {
     if (profilePath) {
-      const cleanupVerified = await cleanupFailedLaunch(platform, profilePath, process);
-      if (!cleanupVerified) throw startupDiagnosticError('OWNED_BROWSER_LAUNCH_FAILED_CLEANUP_UNKNOWN', {
-        stage: 'FAILED_LAUNCH_CLEANUP', reason: 'CLEANUP_UNVERIFIED'
+      const cleanup = await cleanupFailedLaunch(platform, profilePath, process);
+      if (cleanup.overallStatus !== 'VERIFIED') throw startupDiagnosticError('OWNED_BROWSER_LAUNCH_FAILED_CLEANUP_UNKNOWN', {
+        stage: 'FAILED_LAUNCH_CLEANUP', reason: 'CLEANUP_UNVERIFIED',
+        originalStartupDiagnostic: getOwnedBrowserStartupDiagnostic(error) ?? null,
+        failedLaunchCleanup: cleanup
       }, error);
     }
     throw error instanceof Error ? error : new Error('OWNED_BROWSER_LAUNCH_FAILED');

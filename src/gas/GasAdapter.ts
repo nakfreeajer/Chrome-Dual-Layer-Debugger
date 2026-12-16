@@ -1,6 +1,9 @@
 import { createRequire } from 'node:module';
 import { detectLayer } from '../core/LayerDetector.js';
 import type { DiscoveredPage } from '../browser/BrowserDiscovery.js';
+import { validateLoopbackTestEndpoint } from '../core/TestSafetyBoundary.js';
+import { createRestrictedWebSocketConstructor, type RestrictedWebSocketConstructor } from '../browser/RestrictedCdpTransport.js';
+import { FixtureLifecycleController, type FixtureRuntimeTargetIdentity } from '../testing/FixtureLifecycle.js';
 
 const require = createRequire(import.meta.url);
 
@@ -8,6 +11,7 @@ export interface GasTargetInfo {
   targetId: string;
   type: string;
   url: string;
+  parentFrameId?: string;
 }
 
 export interface GasSessionInfo {
@@ -78,6 +82,7 @@ export interface GasScopedCommand {
 
 export interface GasTestTargetAuthorization {
   mode: 'TEST';
+  scopeKind: 'FRAME';
   targetId: string;
   fixtureId: string;
   approvalReference: string;
@@ -89,10 +94,11 @@ export interface GasTestTargetContext {
   executionContextId: number;
   frameId: string;
   defaultWorld: boolean;
+  parentFrameId: string;
 }
 
 export interface GasRemoteDebugApi {
-  connectBrowserCdp(options: { host: string; port: number }): Promise<DependencyState>;
+  connectBrowserCdp(options: { host: string; port: number; WebSocketImpl?: RestrictedWebSocketConstructor }): Promise<DependencyState>;
   discoverTargets(state: DependencyState): Promise<Array<Record<string, unknown>>>;
   attachRecursive(state: DependencyState, options: { targetSelector: (target: Record<string, unknown>) => boolean }): Promise<{ targetInfo: Record<string, unknown>; sessionId: string } | null>;
   waitForDefaultContexts(state: DependencyState, options: {
@@ -209,6 +215,8 @@ function idField(record: Record<string, unknown>, primary: string, fallback = ''
 export class GasAdapter {
   private state?: DependencyState;
   private readonly api: GasRemoteDebugApi;
+  private pendingTestTarget?: GasTestTargetContext;
+  private verifiedTestBinding?: { identity: FixtureRuntimeTargetIdentity; fixtureId: string; fixtureLifecycle: FixtureLifecycleController };
 
   constructor(api: GasRemoteDebugApi = dependency) {
     this.api = api;
@@ -279,7 +287,8 @@ export class GasAdapter {
         targets: targets.map((target) => ({
           targetId: idField(target, 'targetId', 'id'),
           type: stringField(target.type),
-          url: redactGasSecrets(stringField(target.url))
+          url: redactGasSecrets(stringField(target.url)),
+          parentFrameId: stringField(target.parentFrameId)
         })),
         sessions: sessions.map((session) => ({
           sessionId: stringField(session.sessionId),
@@ -316,23 +325,42 @@ export class GasAdapter {
   }
 
   /** Attach an already-existing explicitly authorized synthetic TEST target by native targetId. */
-  async connectTestTarget(endpoint: string, authorization: GasTestTargetAuthorization): Promise<GasTestTargetContext[]> {
-    if (authorization.mode !== 'TEST' || !authorization.targetId.trim() || !authorization.fixtureId.trim() || !authorization.approvalReference.trim()) {
+  async connectTestTarget(endpoint: string, authorization: GasTestTargetAuthorization,
+    fixtureLifecycle?: FixtureLifecycleController): Promise<GasTestTargetContext[]> {
+    const parsedEndpoint = validateLoopbackTestEndpoint(endpoint);
+    if (parsedEndpoint.protocol !== 'http:') throw new Error('GAS_TEST_ENDPOINT_PROTOCOL_UNSUPPORTED');
+    if (authorization.mode !== 'TEST' || authorization.scopeKind !== 'FRAME' || !authorization.targetId.trim()
+      || !authorization.fixtureId.trim() || !authorization.approvalReference.trim()) {
       throw new Error('A target-bound TEST authorization is required');
     }
+    if (!(fixtureLifecycle instanceof FixtureLifecycleController)) throw new Error('GAS_OOPIF_TEST_OWNERSHIP_UNVERIFIED');
+    fixtureLifecycle.assertOwnershipPrepared(authorization.fixtureId);
     if (this.state) throw new Error('GasAdapter is already connected; disconnect before starting another discovery');
-    const state = await this.api.connectBrowserCdp(parseBrowserEndpoint(endpoint));
+    const state = await this.api.connectBrowserCdp({
+      ...parseBrowserEndpoint(endpoint), WebSocketImpl: createRestrictedWebSocketConstructor(endpoint)
+    });
     this.state = state;
     try {
       const targets = await this.api.discoverTargets(state);
       const matches = targets.filter((target) => idField(target, 'targetId', 'id') === authorization.targetId
-        && (target.type === 'page' || target.type === 'iframe'));
-      if (matches.length !== 1) throw new Error('Authorized TEST target is missing or ambiguous');
+        && target.type === 'iframe');
+      if (matches.length !== 1 || typeof matches[0].parentFrameId !== 'string' || !matches[0].parentFrameId) {
+        throw new Error('Authorized TEST target is missing, ambiguous, or has no native parent frame');
+      }
+      const parentFrameId = matches[0].parentFrameId;
       const attached = await this.api.attachRecursive(state, {
         targetSelector: (target) => idField(target, 'targetId', 'id') === authorization.targetId
       });
       if (!attached) throw new Error('gas-remote-debug did not attach the authorized existing TEST target');
       const attachedSessionId = attached.sessionId;
+      const attachedTargetId = idField(attached.targetInfo, 'targetId', 'id');
+      const session = state.registries.sessions.get(attachedSessionId);
+      const registeredTarget = state.registries.targets.get(authorization.targetId);
+      if (attachedTargetId !== authorization.targetId || attached.targetInfo.parentFrameId !== parentFrameId
+        || !session || session.targetId !== authorization.targetId
+        || session.detached === true || !registeredTarget || registeredTarget.type !== 'iframe' || registeredTarget.destroyed === true) {
+        throw new Error('GAS_TEST_TARGET_SESSION_ASSOCIATION_INVALID');
+      }
       const readyContexts = await this.api.waitForDefaultContexts(state, {
         timeoutMs: 5000,
         pollMs: 100,
@@ -351,15 +379,21 @@ export class GasAdapter {
           && context.sessionId === attachedSessionId
           && context.alive === true
           && context.defaultWorld === true
-          && Number.isSafeInteger(context.executionContextId))
+          && Number.isSafeInteger(context.executionContextId)
+          && typeof context.frameId === 'string' && context.frameId.length > 0
+          && state.registries.frames.get(context.frameId)?.sessionId === attachedSessionId
+          && state.registries.frames.get(context.frameId)?.detached !== true)
         .map((context) => ({
           targetId: authorization.targetId,
           sessionId: attachedSessionId,
           executionContextId: context.executionContextId as number,
           frameId: stringField(context.frameId),
-          defaultWorld: true
+          defaultWorld: true,
+          parentFrameId
         }));
       if (contexts.length === 0) throw new Error('Authorized TEST target has no live default execution context');
+      this.pendingTestTarget = contexts.length === 1 ? contexts[0] : undefined;
+      this.verifiedTestBinding = undefined;
       return contexts;
     } catch (error) {
       await this.disconnect();
@@ -370,12 +404,51 @@ export class GasAdapter {
   async disconnect(): Promise<void> {
     const state = this.state;
     this.state = undefined;
+    this.pendingTestTarget = undefined;
+    this.verifiedTestBinding = undefined;
     if (state) await this.api.disconnect(state);
   }
 
+  authorizeTestTargetBinding(fixtureLifecycle: FixtureLifecycleController, identity: FixtureRuntimeTargetIdentity): void {
+    const lease = fixtureLifecycle.assertGasTargetBinding(identity);
+    const pending = this.pendingTestTarget;
+    if (!pending || identity.backend !== 'GAS_OOPIF' || identity.scopeKind !== 'FRAME'
+      || identity.targetId !== pending.targetId || identity.sessionId !== pending.sessionId
+      || identity.executionContextId !== pending.executionContextId || identity.frameId !== pending.frameId
+      || identity.parentFrameId !== pending.parentFrameId || identity.targetId !== identity.playwrightFrameId
+      || identity.frameId !== identity.playwrightFrameId || identity.parentFrameId !== identity.pageFrameId) {
+      throw new Error('FIXTURE_TARGET_ATTESTATION_NOT_VERIFIED');
+    }
+    this.verifiedTestBinding = { identity, fixtureId: lease.fixtureId, fixtureLifecycle };
+  }
+
   async sendScopedCommand(request: GasScopedCommand): Promise<unknown> {
-    if (!this.state) throw new Error('GasAdapter is not connected');
+    const binding = this.verifiedTestBinding;
+    if (!binding || !this.state || binding.identity.backend !== 'GAS_OOPIF'
+      || request.targetId !== binding.identity.targetId || request.sessionId !== binding.identity.sessionId
+      || request.testAuthorization?.mode !== 'TEST' || request.testAuthorization.targetId !== binding.identity.targetId
+      || request.testAuthorization.fixtureId !== binding.fixtureId
+      || (request.executionContextId !== undefined && request.executionContextId !== binding.identity.executionContextId)) {
+      throw new Error('GAS_OOPIF_TEST_OWNERSHIP_UNVERIFIED');
+    }
+    const identity = binding.identity;
+    if (identity.backend !== 'GAS_OOPIF') throw new Error('GAS_OOPIF_TEST_OWNERSHIP_UNVERIFIED');
+    binding.fixtureLifecycle.assertGasTargetOperation(identity);
     if (!this.api.sendScopedCdpCommand) throw new Error('gas-remote-debug scoped control API is unavailable');
+    const currentTargets = await this.api.discoverTargets(this.state);
+    const currentMatches = currentTargets.filter((target) => idField(target, 'targetId', 'id') === identity.targetId
+      && target.type === 'iframe' && target.parentFrameId === identity.parentFrameId);
+    if (currentMatches.length !== 1) throw new Error('GAS_TEST_NATIVE_PARENT_BINDING_STALE');
+    const session = this.state.registries.sessions.get(identity.sessionId);
+    const target = this.state.registries.targets.get(identity.targetId);
+    const context = this.state.registries.contexts.get(`${identity.sessionId}:${identity.executionContextId}`);
+    const frame = this.state.registries.frames.get(identity.frameId);
+    if (!session || session.detached === true || session.targetId !== identity.targetId
+      || !target || target.destroyed === true || target.type !== 'iframe'
+      || !context || context.alive !== true || context.defaultWorld !== true || context.targetId !== identity.targetId
+      || context.frameId !== identity.frameId || !frame || frame.detached === true || frame.sessionId !== identity.sessionId) {
+      throw new Error('GAS_TEST_RUNTIME_IDENTITY_STALE');
+    }
     return this.api.sendScopedCdpCommand(this.state, request);
   }
 }

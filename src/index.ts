@@ -38,3 +38,5 @@ export { launchOwnedBrowser, isActiveOwnedBrowserLease } from './testing/OwnedBr
 export type { OwnedBrowserLease, OwnedBrowserCleanupResult, OwnedResourceStatus } from './testing/OwnedBrowserProcess.js';
 export * from './relay/PromptArtifactStore.js';
 export * from './relay/PromptRelayDescriptor.js';
+export { TRUSTED_CONSUMER_CONTRACT, runTrustedConsumerSmoke, runCdldConsumerSmoke } from './cli/main.js';
+export type { TrustedConsumerSmokeRequest, CdldConsumerSmokeRequest, TrustedConsumerSmokeResult } from './cli/main.js';

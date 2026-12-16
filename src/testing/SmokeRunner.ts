@@ -14,11 +14,12 @@ export interface SmokeRunnerOptions {
   timeline: Timeline;
   authorization: TestTargetAuthorization;
   observer?: SmokeObserverLifecycle;
+  assertTargetEnvelope?: () => Promise<void> | void;
 }
 
 /** Executes a previously validated scenario using only the accepted TEST.1A backend contract. */
 export async function runSmokeScenario(options: SmokeRunnerOptions): Promise<SmokeScenarioResult> {
-  const { backend, scenario, timeline, authorization, observer } = options;
+  const { backend, scenario, timeline, authorization, observer, assertTargetEnvelope } = options;
   const source = backend.backend === 'PLAYWRIGHT' ? 'PLAYWRIGHT' : 'GAS';
   const scenarioData = { scenarioId: scenario.scenarioId, backend: backend.backend };
   timeline.append(timeline.create({ source: 'CORE', category: 'ACTION', type: 'SCENARIO_STARTED', data: scenarioData }));
@@ -28,6 +29,7 @@ export async function runSmokeScenario(options: SmokeRunnerOptions): Promise<Smo
   try {
     if (observer) await observer.start();
     for (const step of scenario.steps) {
+      await assertTargetEnvelope?.();
       const normalizedStep = { ...step, scenarioId: scenario.scenarioId };
       const result = step.kind === 'assert'
         ? await assertWithTimeline(backend, normalizedStep, step.predicate, step.expected, timeline, authorization)

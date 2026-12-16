@@ -68,6 +68,24 @@ test('discovery contract parser requires separately selected JSON mode and rejec
   }
 });
 
+test('explicit remote discovery remains read-only while TEST parsers retain loopback-only enforcement', async () => {
+  const remote = 'https://observe.example:9444';
+  assert.equal(parseDiscoveryContractOptions(['--format', 'json', '--endpoint', remote]).endpoint, remote);
+  const { record, dependencies } = harness();
+  let selectedEndpoint = '';
+  const remoteDependencies: DiscoveryContractDependencies = {
+    ...dependencies,
+    createDiscovery(endpoint) { selectedEndpoint = endpoint; return dependencies.createDiscovery(endpoint); }
+  };
+  assert.equal(await runDiscoveryContractCli(['--format', 'json', '--endpoint', remote], remoteDependencies), 0);
+  assert.equal(selectedEndpoint, remote);
+  assert.equal(record.browserDisconnected, 1);
+  assert.equal(JSON.parse(record.output).cleanup.fixtureOwnership, 'NOT_ASSESSED');
+  // The remote OBSERVE authority is not reused by any TEST parser.
+  const { parseSmokeCliOptions } = await import('../../src/cli/main.js');
+  assert.throws(() => parseSmokeCliOptions(['--scenario', 's', '--backend', 'PLAYWRIGHT', '--endpoint', remote, '--approval-reference', 'label']), /loopback/);
+});
+
 test('ordinary browser discovery returns structured identities and explicit unknown GAS mapping without claiming ownership', async () => {
   const { record, dependencies } = harness();
   assert.equal(await runDiscoveryContractCli(['--format', 'json'], dependencies), 0);

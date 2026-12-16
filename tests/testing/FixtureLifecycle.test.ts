@@ -17,16 +17,18 @@ import {
   type SyntheticFixtureLease
 } from '../../src/testing/FixtureLifecycle.js';
 import type { SmokeTarget } from '../../src/testing/SmokeScenario.js';
-import { PlaywrightBrowserDiscovery, type RunnerOwnedPageReceipt, type RunnerOwnedPageVerification } from '../../src/browser/PlaywrightBrowserDiscovery.js';
+import { PlaywrightBrowserDiscovery, type RunnerOwnedPageIdentity, type RunnerOwnedPageReceipt, type RunnerOwnedPageVerification } from '../../src/browser/PlaywrightBrowserDiscovery.js';
 
 const target: SmokeTarget = { pageUrl: 'http://127.0.0.1/synthetic', scope: { kind: 'PAGE' } };
-const pageIdentity: FixtureRuntimeTargetIdentity = { backend: 'PLAYWRIGHT', scopeKind: 'PAGE', contextId: 'CONTEXT-0001', pageId: 'PAGE-0001' };
+const pageIdentity: RunnerOwnedPageIdentity = { backend: 'PLAYWRIGHT', scopeKind: 'PAGE', contextId: 'CONTEXT-0001', pageId: 'PAGE-0001' };
 const pageBinding = { fixtureId: 'fixture-test', target, runtimeIdentity: pageIdentity };
 let generatedRuntimeTargetSequence = 0;
 
 /** Seed the discovery-owned registry as a deterministic test fixture, then use the real one-use verifier. */
 function ownerVerification(leaseId: string, identity: FixtureRuntimeTargetIdentity): { verification?: RunnerOwnedPageVerification; page: object } {
-  if (identity.backend !== 'PLAYWRIGHT' || identity.scopeKind !== 'PAGE') return { page: {} };
+  if (identity.backend !== 'PLAYWRIGHT') return { page: {} };
+  const pageIdentity = identity.scopeKind === 'PAGE' ? identity
+    : { backend: 'PLAYWRIGHT' as const, scopeKind: 'PAGE' as const, contextId: identity.contextId, pageId: identity.pageId };
   const discovery = Object.create(PlaywrightBrowserDiscovery.prototype) as PlaywrightBrowserDiscovery;
   let closed = false;
   const page = { isClosed: () => closed, async close() { closed = true; } } as unknown as import('playwright').Page;
@@ -41,12 +43,12 @@ function ownerVerification(leaseId: string, identity: FixtureRuntimeTargetIdenti
     runnerOwnedFixtureLeases: Set<string>;
   };
   state.browser = { contexts: () => [context] } as unknown as import('playwright').Browser;
-  state.ids = { forContext: () => identity.contextId, forPage: () => identity.pageId };
+  state.ids = { forContext: () => pageIdentity.contextId, forPage: () => pageIdentity.pageId };
   state.runnerOwnedPages = new Set([page]);
   state.runnerOwnedPageReceipts = new Map([[receipt, { leaseId, page, context,
-    contextId: identity.contextId, pageId: identity.pageId }]]);
+    contextId: pageIdentity.contextId, pageId: pageIdentity.pageId }]]);
   state.runnerOwnedFixtureLeases = new Set([leaseId]);
-  return { verification: discovery.consumeRunnerOwnedPageReceipt(receipt, leaseId, page, identity as never) ?? undefined, page };
+  return { verification: discovery.consumeRunnerOwnedPageReceipt(receipt, leaseId, page, pageIdentity) ?? undefined, page };
 }
 
 function identityEqual(left: FixtureRuntimeTargetIdentity, right: FixtureRuntimeTargetIdentity): boolean {
@@ -54,11 +56,15 @@ function identityEqual(left: FixtureRuntimeTargetIdentity, right: FixtureRuntime
 }
 
 function createDriver(options: { leaseId?: string; runtimeIdentity?: FixtureRuntimeTargetIdentity; runtimeOwnedByLease?: boolean;
+  ownership?: 'CDLD_SYNTHETIC' | 'HUMAN_MANAGED_EXTERNAL';
   target?: SmokeTarget; attestation?: (lease: SyntheticFixtureLease, actual: FixtureRuntimeTargetIdentity, challenge: string, valid: FixtureTargetAttestationFactory) => Promise<unknown> | unknown } = {}) {
   const calls: string[] = [];
   const leaseTarget = options.target ?? target;
-  const lease: SyntheticFixtureLease = { schemaVersion: 1, kind: 'CDLD_SYNTHETIC_FIXTURE_LEASE', ownership: 'CDLD_SYNTHETIC',
-    fixtureId: 'fixture-test', driverId: 'synthetic-driver', leaseId: options.leaseId ?? 'lease-test', target: leaseTarget, ownedResourceIds: ['owned-data-set', 'owned-resource'] };
+  const lease: SyntheticFixtureLease = options.ownership === 'HUMAN_MANAGED_EXTERNAL'
+    ? { schemaVersion: 1, kind: 'CDLD_EXTERNAL_FIXTURE_LEASE', ownership: 'HUMAN_MANAGED_EXTERNAL',
+      fixtureId: 'fixture-test', driverId: 'synthetic-driver', leaseId: options.leaseId ?? 'lease-test', target: leaseTarget, ownedResourceIds: [] }
+    : { schemaVersion: 1, kind: 'CDLD_SYNTHETIC_FIXTURE_LEASE', ownership: 'CDLD_SYNTHETIC',
+      fixtureId: 'fixture-test', driverId: 'synthetic-driver', leaseId: options.leaseId ?? 'lease-test', target: leaseTarget, ownedResourceIds: ['owned-data-set', 'owned-resource'] };
   let hostRuntimeIdentity: FixtureRuntimeTargetIdentity | undefined;
   let runtimeCreatedAfterSetup = false;
   let runtimeLeaseId: string | undefined;
@@ -83,6 +89,7 @@ function createDriver(options: { leaseId?: string; runtimeIdentity?: FixtureRunt
     challenge, attestationId: `attestation-${calls.filter((call) => call === 'attest').length}`, runtimeIdentitySha256: fixtureRuntimeIdentitySha256(actual) });
   const driver: SyntheticFixtureDriver = {
     driverId: 'synthetic-driver',
+    ...(options.ownership ? { ownership: options.ownership } : {}),
     async setup() { calls.push('setup'); return lease; },
     async verifyOwnership() { calls.push('verifyOwnership'); return true; },
     async reset() { calls.push('reset'); },
@@ -105,10 +112,13 @@ function createDriver(options: { leaseId?: string; runtimeIdentity?: FixtureRunt
 function bindingFor(driver: ReturnType<typeof createDriver>, fixtureTarget: SmokeTarget = target,
   runtimeIdentity: FixtureRuntimeTargetIdentity = driver.hostRuntimeIdentity!) {
   assert.ok(driver.hostRuntimeIdentity, 'host runtime target must exist before binding');
-  const owner = driver.calls.includes('runtime:create') && driver.hostRuntimeIdentity?.backend === 'PLAYWRIGHT'
-    ? ownerVerification(driver.lease.leaseId, driver.hostRuntimeIdentity) : undefined;
+  const ownerScopeIdentity: RunnerOwnedPageIdentity = driver.hostRuntimeIdentity.backend === 'PLAYWRIGHT'
+    ? driver.hostRuntimeIdentity.scopeKind === 'PAGE' ? driver.hostRuntimeIdentity
+      : { backend: 'PLAYWRIGHT', scopeKind: 'PAGE', contextId: driver.hostRuntimeIdentity.contextId, pageId: driver.hostRuntimeIdentity.pageId }
+    : pageIdentity;
+  const owner = driver.calls.includes('runtime:create') ? ownerVerification(driver.lease.leaseId, ownerScopeIdentity) : undefined;
   return { fixtureId: 'fixture-test', target: fixtureTarget, runtimeIdentity,
-    ownerVerification: owner?.verification, page: owner?.page };
+    ownerVerification: owner?.verification, ownerIdentity: owner?.verification ? ownerScopeIdentity : undefined, page: owner?.page };
 }
 
 type FixtureTargetAttestationFactory = (lease: SyntheticFixtureLease, identity: FixtureRuntimeTargetIdentity, challenge: string) => FixtureTargetAttestation;
@@ -140,6 +150,53 @@ test('two-stage fake-host lifecycle leases data before runtime creation, then at
   assert.equal(fixtureCleanupStatusFromEvidence(j.entries), 'VERIFIED');
   assert.ok(j.entries.every((entry, index) => entry.sequence === index + 1));
   assert.equal(JSON.stringify(j.entries).includes('page-private-id'), false);
+});
+
+test('Human-managed GAS FRAME stays outside the lease while runner resources and native binding remain verified', async () => {
+  const gasFrame: FixtureRuntimeTargetIdentity = { backend: 'GAS_OOPIF', scopeKind: 'FRAME', targetId: 'GAS-TARGET-1',
+    sessionId: 'GAS-SESSION-1', executionContextId: 27, frameId: 'GAS-TARGET-1', pageFrameId: 'HOST-FRAME-1',
+    playwrightFrameId: 'GAS-TARGET-1', parentFrameId: 'HOST-FRAME-1' };
+  const externalTarget: SmokeTarget = { pageUrl: 'https://script.google.com/macros/s/example/exec',
+    scope: { kind: 'FRAME', url: 'https://script.google.com/macros/s/example/usercodeapp' } };
+  const f = createDriver({ ownership: 'HUMAN_MANAGED_EXTERNAL', runtimeIdentity: gasFrame, target: externalTarget });
+  const j = memoryJournal(); const c = controller(f.driver, j, 100, externalTarget);
+  await c.instance.prepare();
+  assert.deepEqual(f.calls, ['setup', 'verifyOwnership', 'verifyReset'],
+    'external fixture verification does not reset or mutate the Human deployment');
+  assert.equal(c.instance.verifiedLease?.ownership, 'HUMAN_MANAGED_EXTERNAL');
+  assert.deepEqual(c.instance.verifiedLease?.ownedResourceIds, []);
+  f.createRuntimeTarget(gasFrame);
+  await c.instance.bindTarget(bindingFor(f, externalTarget, gasFrame));
+  assert.equal(c.instance.assertGasTargetBinding(gasFrame).ownership, 'HUMAN_MANAGED_EXTERNAL');
+  await c.instance.startRun();
+  assert.equal(c.instance.assertGasTargetOperation(gasFrame).ownership, 'HUMAN_MANAGED_EXTERNAL');
+  await c.instance.finishRun('PASS');
+  const summary = await c.instance.finish('VERIFIED');
+  assert.equal(summary.targetBindingStatus, 'VERIFIED');
+  assert.equal(summary.browserResourceClosureStatus, 'VERIFIED');
+  assert.equal(summary.teardownStatus, 'NOT_OWNED');
+  assert.equal(summary.cleanupVerificationStatus, 'NOT_OWNED');
+  assert.equal(summary.overallStatus, 'PASS');
+  assert.deepEqual(f.calls, ['setup', 'verifyOwnership', 'verifyReset', 'runtime:create', 'attest'],
+    'the remote deployment is never passed to reset, teardown, or cleanup methods');
+  assert.ok(j.entries.filter((entry) => entry.ownership !== undefined).every((entry) => entry.ownership === 'HUMAN_MANAGED_EXTERNAL'));
+  assert.equal(fixtureCleanupStatusFromEvidence(j.entries), 'NOT_OWNED');
+  const falseExternalClaim = j.entries.map((entry) => entry.phase === 'VERIFY_CLEANUP' ? { ...entry, ownership: 'CDLD_SYNTHETIC' as const } : entry);
+  assert.equal(fixtureCleanupStatusFromEvidence(falseExternalClaim), 'FAILED', 'NOT_OWNED cannot be inferred from a synthetic lease');
+});
+
+test('external URL and target markers cannot claim external ownership through a synthetic driver', async () => {
+  const externalTarget: SmokeTarget = { pageUrl: 'https://script.google.com/macros/s/example/exec',
+    scope: { kind: 'FRAME', url: 'https://script.google.com/macros/s/example/usercodeapp' } };
+  const f = createDriver({ target: externalTarget });
+  f.driver.setup = async () => ({ schemaVersion: 1, kind: 'CDLD_EXTERNAL_FIXTURE_LEASE', ownership: 'HUMAN_MANAGED_EXTERNAL',
+    fixtureId: 'fixture-test', driverId: 'synthetic-driver', leaseId: 'lease-test', target: externalTarget, ownedResourceIds: [] });
+  const c = controller(f.driver, memoryJournal(), 100, externalTarget);
+  await assert.rejects(c.instance.prepare(), /FIXTURE_LEASE_INVALID/);
+  assert.deepEqual(f.calls, []);
+  const summary = await c.instance.finish('VERIFIED');
+  assert.equal(summary.cleanupVerificationStatus, 'UNKNOWN');
+  assert.equal(summary.overallStatus, 'FAIL');
 });
 
 test('missing owner receipt blocks target attestation and RUN while still allowing owned data cleanup', async () => {
@@ -249,22 +306,41 @@ test('wrong Playwright page/context identity is rejected by host registry, not U
   ];
   for (const candidate of mismatches) {
     const f = createDriver(); const c = controller(f.driver); await c.instance.prepare(); f.createRuntimeTarget(pageIdentity);
-    await assert.rejects(c.instance.bindTarget({ ...bindingFor(f), runtimeIdentity: candidate }), /FIXTURE_TARGET_OWNER_RECEIPT_NOT_VERIFIED/);
+    await assert.rejects(c.instance.bindTarget({ ...bindingFor(f), runtimeIdentity: candidate }), /FIXTURE_TARGET_ATTESTATION_NOT_VERIFIED/);
     await assert.rejects(c.instance.startRun(), /FIXTURE_PRECONDITIONS_NOT_VERIFIED/);
     assert.equal((await c.instance.finish('VERIFIED')).runStatus, 'NOT_STARTED');
   }
 });
 
-test('fixture lifecycle rejects FRAME and GAS_OOPIF scopes until independently supported', async () => {
+test('fixture lifecycle accepts an independently attested GAS OOPIF FRAME identity and rejects GAS PAGE', async () => {
   const frameTarget: SmokeTarget = { pageUrl: target.pageUrl, scope: { kind: 'FRAME', url: 'http://127.0.0.1/synthetic-frame' } };
-  assert.throws(() => controller(createDriver({ target: frameTarget }).driver, memoryJournal(), 100, frameTarget), /FIXTURE_LIFECYCLE_SCOPE_UNSUPPORTED/);
-  const f = createDriver(); const c = controller(f.driver); await c.instance.prepare();
-  const gasIdentity: FixtureRuntimeTargetIdentity = { backend: 'GAS_OOPIF', scopeKind: 'PAGE', targetId: 'native-target-1', sessionId: 'native-session-1', executionContextId: 21, frameId: 'native-frame-1' };
-  f.createRuntimeTarget(gasIdentity);
-  await assert.rejects(c.instance.bindTarget({ ...bindingFor(f), runtimeIdentity: gasIdentity }), /FIXTURE_LIFECYCLE_SCOPE_UNSUPPORTED/);
-  await assert.rejects(c.instance.startRun(), /FIXTURE_PRECONDITIONS_NOT_VERIFIED/);
-  assert.equal(f.calls.includes('attest'), false);
-  assert.equal((await c.instance.finish('VERIFIED')).targetBindingStatus, 'FAILED');
+  const frameIdentity: FixtureRuntimeTargetIdentity = { backend: 'PLAYWRIGHT', scopeKind: 'FRAME', contextId: 'CONTEXT-0001', pageId: 'PAGE-0001', frameId: 'FRAME-0001', protocolFrameId: 'PROTO-FRAME-1' };
+  const frameDriver = createDriver({ target: frameTarget, runtimeIdentity: frameIdentity });
+  const frameController = controller(frameDriver.driver, memoryJournal(), 100, frameTarget);
+  await frameController.instance.prepare(); frameDriver.createRuntimeTarget(frameIdentity);
+  await frameController.instance.bindTarget(bindingFor(frameDriver, frameTarget));
+  assert.equal(frameController.journal.entries.at(-1)?.status, 'VERIFIED');
+  await frameController.instance.finish('VERIFIED');
+  const gasTarget: SmokeTarget = { pageUrl: target.pageUrl, scope: { kind: 'FRAME', url: 'http://127.0.0.1/synthetic-oopif' } };
+  const gasIdentity: FixtureRuntimeTargetIdentity = { backend: 'GAS_OOPIF', scopeKind: 'FRAME', targetId: 'native-frame-1', sessionId: 'native-session-1',
+    executionContextId: 21, frameId: 'native-frame-1', pageFrameId: 'native-parent-frame-1',
+    playwrightFrameId: 'native-frame-1', parentFrameId: 'native-parent-frame-1' };
+  const gasDriver = createDriver({ target: gasTarget, runtimeIdentity: gasIdentity });
+  const gasController = controller(gasDriver.driver, memoryJournal(), 100, gasTarget);
+  await gasController.instance.prepare(); gasDriver.createRuntimeTarget(gasIdentity);
+  await gasController.instance.bindTarget(bindingFor(gasDriver, gasTarget));
+  assert.equal(gasController.instance.assertGasTargetBinding(gasIdentity).fixtureId, 'fixture-test');
+  await gasController.instance.startRun();
+  assert.equal(gasController.instance.assertGasTargetOperation(gasIdentity).leaseId, gasDriver.lease.leaseId);
+  await gasController.instance.finish('VERIFIED');
+
+  const pageGas: FixtureRuntimeTargetIdentity = { ...gasIdentity, scopeKind: 'PAGE' };
+  const pageDriver = createDriver({ runtimeIdentity: pageGas });
+  const pageController = controller(pageDriver.driver);
+  await pageController.instance.prepare(); pageDriver.createRuntimeTarget(pageGas);
+  await assert.rejects(pageController.instance.bindTarget({ ...bindingFor(pageDriver), runtimeIdentity: pageGas }), /FIXTURE_LIFECYCLE_SCOPE_UNSUPPORTED/);
+  assert.equal(pageDriver.calls.includes('attest'), false);
+  await pageController.instance.finish('VERIFIED');
 });
 
 test('missing or ambiguous runtime identity fails before driver attestation and leaves actions disabled', async () => {
@@ -280,7 +356,12 @@ test('missing or ambiguous runtime identity fails before driver attestation and 
 
 test('runtime scope kind must exactly match the leased PAGE or FRAME scope', async () => {
   const frameTarget: SmokeTarget = { pageUrl: target.pageUrl, scope: { kind: 'FRAME', url: 'http://127.0.0.1/synthetic-frame' } };
-  assert.throws(() => controller(createDriver({ target: frameTarget }).driver, memoryJournal(), 100, frameTarget), /FIXTURE_LIFECYCLE_SCOPE_UNSUPPORTED/);
+  const frameIdentity: FixtureRuntimeTargetIdentity = { backend: 'PLAYWRIGHT', scopeKind: 'FRAME', contextId: 'CONTEXT-0001', pageId: 'PAGE-0001', frameId: 'FRAME-0001', protocolFrameId: 'PROTO-FRAME-1' };
+  const f = createDriver({ target: frameTarget, runtimeIdentity: frameIdentity }); const c = controller(f.driver, memoryJournal(), 100, frameTarget);
+  await c.instance.prepare(); f.createRuntimeTarget(frameIdentity);
+  await assert.rejects(c.instance.bindTarget(bindingFor(f, frameTarget, pageIdentity)), /FIXTURE_TARGET_BINDING_MISMATCH/);
+  assert.equal(f.calls.includes('attest'), false);
+  await c.instance.finish('FAILED');
 });
 
 test('forged or incomplete driver attestation fails closed before RUN', async () => {

@@ -8,16 +8,22 @@ const intent = { mode: 'TEST' as const, fixtureId: 'receipt-fixture', approvalRe
 function createDiscovery() {
   const discovery = new PlaywrightBrowserDiscovery('http://127.0.0.1:9444');
   const pages: Page[] = [];
-  const pageRecords = new WeakMap<Page, { url: string; closed: boolean }>();
+  const pageRecords = new WeakMap<Page, { url: string; closed: boolean; bringToFrontCalls: number; activationError?: Error }>();
   const context = {
     pages: () => pages,
     async newPage() {
-      const record = { url: 'about:blank', closed: false };
+      const record: { url: string; closed: boolean; bringToFrontCalls: number; activationError?: Error } = {
+        url: 'about:blank', closed: false, bringToFrontCalls: 0
+      };
       const page = {
         context: () => context,
         isClosed: () => record.closed,
         url: () => record.url,
         async goto(url: string) { record.url = url; },
+        async bringToFront() {
+          record.bringToFrontCalls += 1;
+          if (record.activationError) throw record.activationError;
+        },
         async close() { record.closed = true; }
       } as unknown as Page;
       pageRecords.set(page, record);
@@ -28,21 +34,86 @@ function createDiscovery() {
   const browser = { isConnected: () => true, contexts: () => [context] } as unknown as Browser;
   const internal = discovery as unknown as {
     browser: Browser;
+    browserConnectionMode: 'OBSERVE' | 'TEST';
     ids: { forContext(context: object): string; forPage(page: object): string };
+    sessions: Map<Page, import('playwright').CDPSession>;
     discoverPage(page: Page, context: BrowserContext): Promise<unknown>;
   };
   internal.browser = browser;
+  internal.browserConnectionMode = 'TEST';
   internal.discoverPage = async (page, ownerContext) => ({
     pageId: internal.ids.forPage(page), contextId: internal.ids.forContext(ownerContext), url: page.url(), mode: 'BROWSER_ONLY', frames: [], executionContextIds: []
   });
+  const connection = browser as unknown as { setConnected(value: boolean): void };
+  let connected = true;
+  connection.setConnected = (value: boolean) => { connected = value; };
+  (browser as unknown as { isConnected(): boolean }).isConnected = () => connected;
+  const originalDiscoverPage = internal.discoverPage;
+  internal.discoverPage = async (page, ownerContext) => {
+    internal.sessions.set(page, {} as import('playwright').CDPSession);
+    return originalDiscoverPage(page, ownerContext);
+  };
 
   async function create(leaseId: string) {
     const result = await discovery.createRunnerOwnedPage('http://127.0.0.1:4567/fixture', intent, leaseId);
     return { ...result, identity: { backend: 'PLAYWRIGHT', scopeKind: 'PAGE', contextId: result.discovered.contextId, pageId: result.pageId } as RunnerOwnedPageIdentity,
-      isClosed: () => pageRecords.get(result.page)?.closed === true };
+      isClosed: () => pageRecords.get(result.page)?.closed === true,
+      bringToFrontCalls: () => pageRecords.get(result.page)?.bringToFrontCalls ?? 0,
+      setActivationError: (error: Error) => { const record = pageRecords.get(result.page); if (record) record.activationError = error; } };
   }
-  return { discovery, pages, create };
+  return { discovery, pages, create, setConnected: (value: boolean) => connection.setConnected(value), sessions: internal.sessions };
 }
+
+test('activation brings only an exact live runner-owned page forward and returns bounded identity', async () => {
+  const f = createDiscovery();
+  const created = await f.create('lease-activate');
+  const activated = await f.discovery.activateRunnerOwnedPage(created.page);
+  assert.deepEqual(activated, { pageId: created.pageId, url: 'http://127.0.0.1:4567/fixture' });
+  assert.equal(created.bringToFrontCalls(), 1);
+});
+
+test('activation rejects a foreign page before any activation side effect', async () => {
+  const f = createDiscovery();
+  let called = 0;
+  const foreign = { bringToFront: async () => { called += 1; } } as unknown as Page;
+  await assert.rejects(f.discovery.activateRunnerOwnedPage(foreign), /Page is not owned by this TEST runner/);
+  assert.equal(called, 0);
+});
+
+test('activation rejects closed pages and disconnected browser connections', async () => {
+  const f = createDiscovery();
+  const closed = await f.create('lease-activation-closed');
+  await closed.page.close();
+  await assert.rejects(f.discovery.activateRunnerOwnedPage(closed.page), /Runner-owned page is closed/);
+  assert.equal(closed.bringToFrontCalls(), 0);
+
+  const disconnected = await f.create('lease-activation-disconnected');
+  f.setConnected(false);
+  await assert.rejects(f.discovery.activateRunnerOwnedPage(disconnected.page), /browser connection is unavailable/);
+  assert.equal(disconnected.bringToFrontCalls(), 0);
+});
+
+test('activation rejects stale target and missing page-session associations', async () => {
+  const f = createDiscovery();
+  const stale = await f.create('lease-activation-stale');
+  f.pages.splice(f.pages.indexOf(stale.page), 1);
+  await assert.rejects(f.discovery.activateRunnerOwnedPage(stale.page), /target or session is stale/);
+  assert.equal(stale.bringToFrontCalls(), 0);
+
+  const missingSession = await f.create('lease-activation-session');
+  f.sessions.delete(missingSession.page);
+  await assert.rejects(f.discovery.activateRunnerOwnedPage(missingSession.page), /target or session is stale/);
+  assert.equal(missingSession.bringToFrontCalls(), 0);
+});
+
+test('activation failures are propagated without reporting activation success', async () => {
+  const f = createDiscovery();
+  const created = await f.create('lease-activation-error');
+  const activationError = new Error('activation rejected by browser');
+  created.setActivationError(activationError);
+  await assert.rejects(f.discovery.activateRunnerOwnedPage(created.page), (error: unknown) => error === activationError);
+  assert.equal(created.bringToFrontCalls(), 1);
+});
 
 test('owner receipt is private, lease-bound, tied to exact Page and IDs, and consumed once', async () => {
   const f = createDiscovery();

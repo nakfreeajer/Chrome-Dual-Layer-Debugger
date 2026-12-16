@@ -5,6 +5,8 @@ import { connectOverCDPOptions } from './ConnectOptions.js';
 import { V1CorrelationObserver, V1ObserverScopeIds } from './V1CorrelationObserver.js';
 import type { Timeline } from '../trace/Timeline.js';
 import type { BrowserDiscovery, DiscoveryResult, DiscoveredFrame, DiscoveredPage, PageDiscoveryInput } from './BrowserDiscovery.js';
+import { validateLoopbackTestEndpoint } from '../core/TestSafetyBoundary.js';
+import { createRestrictedCdpTransport, type RestrictedCdpTransportDependencies } from './RestrictedCdpTransport.js';
 
 interface ProtocolFrame {
   id: string;
@@ -37,6 +39,25 @@ export interface RunnerOwnedPageIdentity {
   scopeKind: 'PAGE';
   contextId: string;
   pageId: string;
+}
+
+/** Native CDP identity observed from Playwright's exact runner-owned page and OOPIF Frame sessions. */
+export interface RunnerOwnedOopifFrameIdentity {
+  pageFrameId: string;
+  frameId: string;
+}
+
+/** Narrow URL eligibility rule for a deployed Apps Script HTML Service child. */
+export function isEligibleGasHtmlServiceFrameUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' || url.username || url.password || url.hash) return false;
+    const host = url.hostname.toLowerCase();
+    const hostAllowed = host === 'script.google.com' || host.endsWith('.googleusercontent.com');
+    const pathAllowed = /^\/macros\/(?:echo|s\/[A-Za-z0-9_-]+\/exec)$/.test(url.pathname)
+      || url.pathname === '/userCodeAppPanel';
+    return hostAllowed && pathAllowed;
+  } catch { return false; }
 }
 
 interface RunnerOwnedPageReceiptRecord {
@@ -110,6 +131,7 @@ export function normalizeDiscoveredPage(
 
 export class PlaywrightBrowserDiscovery implements BrowserDiscovery {
   private browser?: Browser;
+  private browserConnectionMode?: 'OBSERVE' | 'TEST';
   private readonly ids = new SessionIds();
   private readonly sessions = new Map<Page, CDPSession>();
   private readonly executionContextIds = new Map<Page, Set<number>>();
@@ -119,11 +141,33 @@ export class PlaywrightBrowserDiscovery implements BrowserDiscovery {
   private playwrightFrameIds = new WeakMap<Frame, string>();
   private nextPlaywrightFrameId = 0;
 
-  constructor(private readonly endpoint = 'http://127.0.0.1:9222') {}
+  constructor(
+    private readonly endpoint = 'http://127.0.0.1:9222',
+    private readonly restrictedTransportDependencies?: RestrictedCdpTransportDependencies
+  ) {}
 
   async connect(): Promise<void> {
     if (this.browser?.isConnected()) return;
     this.browser = await chromium.connectOverCDP(this.endpoint, connectOverCDPOptions(this.endpoint));
+    this.browserConnectionMode = 'OBSERVE';
+  }
+
+  private async connectTest(): Promise<void> {
+    if (this.browser?.isConnected()) {
+      if (this.browserConnectionMode !== 'TEST') throw new Error('TEST cannot reuse a non-TEST browser connection');
+      return;
+    }
+    const transport = await createRestrictedCdpTransport(this.endpoint, this.restrictedTransportDependencies);
+    try {
+      transport.open?.();
+      this.browser = await chromium.connectOverCDP(transport, connectOverCDPOptions(this.endpoint));
+      this.browserConnectionMode = 'TEST';
+    } catch (error) {
+      transport.close();
+      this.browser = undefined;
+      this.browserConnectionMode = undefined;
+      throw error;
+    }
   }
 
   async discover(): Promise<DiscoveryResult> {
@@ -157,6 +201,7 @@ export class PlaywrightBrowserDiscovery implements BrowserDiscovery {
     this.nextPlaywrightFrameId = 0;
     const browser = this.browser;
     this.browser = undefined;
+    this.browserConnectionMode = undefined;
     if (browser?.isConnected()) await browser.close();
   }
 
@@ -174,6 +219,7 @@ export class PlaywrightBrowserDiscovery implements BrowserDiscovery {
     page: Page; pageId: string; discovered: DiscoveredPage; ownerReceipt?: RunnerOwnedPageReceipt
   }> {
     validateRunnerPageTestIntent(intent);
+    validateLoopbackTestEndpoint(this.endpoint);
     if (fixtureLeaseId !== undefined && (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(fixtureLeaseId)
       || this.runnerOwnedFixtureLeases.has(fixtureLeaseId))) {
       throw new Error('Fixture target receipt lease is invalid or already registered');
@@ -181,7 +227,7 @@ export class PlaywrightBrowserDiscovery implements BrowserDiscovery {
     if (fixtureLeaseId !== undefined) this.runnerOwnedFixtureLeases.add(fixtureLeaseId);
     let page: Page | undefined;
     try {
-      await this.connect();
+      await this.connectTest();
       const browser = this.browser;
       const context = browser?.contexts()[0];
       if (!context) throw new Error('No connected browser context is available for a runner-owned page');
@@ -201,6 +247,25 @@ export class PlaywrightBrowserDiscovery implements BrowserDiscovery {
       finally { if (fixtureLeaseId !== undefined) this.runnerOwnedFixtureLeases.delete(fixtureLeaseId); }
       throw error;
     }
+  }
+
+  /** Activates only a live PAGE created and retained by this TEST discovery instance. */
+  async activateRunnerOwnedPage(page: Page): Promise<{ pageId: string; url: string }> {
+    if (!this.runnerOwnedPages.has(page)) throw new Error('Page is not owned by this TEST runner');
+
+    const browser = this.browser;
+    if (!browser?.isConnected() || this.browserConnectionMode !== 'TEST') {
+      throw new Error('Runner-owned page browser connection is unavailable');
+    }
+    if (page.isClosed()) throw new Error('Runner-owned page is closed');
+
+    const context = page.context();
+    if (!browser.contexts().includes(context) || !context.pages().includes(page) || !this.sessions.has(page)) {
+      throw new Error('Runner-owned page target or session is stale');
+    }
+
+    await page.bringToFront();
+    return { pageId: this.ids.forPage(page), url: page.url() };
   }
 
   /** Waits for and selects one exact-URL child/main Frame inside a page created by this runner. */
@@ -232,6 +297,64 @@ export class PlaywrightBrowserDiscovery implements BrowserDiscovery {
     const localFrameId = `PLAYWRIGHT-FRAME-${String(this.nextPlaywrightFrameId).padStart(4, '0')}`;
     this.playwrightFrameIds.set(frames[0], localFrameId);
     return { frame: frames[0], frameId: localFrameId };
+  }
+
+  /**
+   * Resolves the one eligible direct GAS HTML Service child only after the
+   * runner-owned parent PAGE has navigated. This deliberately uses Playwright's
+   * live Frame graph; OOPIF protocol identity is bound separately below.
+   */
+  async selectUniqueRunnerOwnedGasHtmlServiceFrame(page: Page, timeoutMs = 5000): Promise<{ frame: Frame; url: string }> {
+    if (!this.runnerOwnedPages.has(page) || page.isClosed()) throw new Error('Page is not owned by this TEST runner');
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 10_000) throw new Error('Frame selection timeout is invalid');
+    const deadline = Date.now() + timeoutMs;
+    do {
+      const candidates = page.frames().filter((frame) => frame !== page.mainFrame() && isEligibleGasHtmlServiceFrameUrl(frame.url()));
+      if (candidates.some((frame) => frame.parentFrame() !== page.mainFrame())) throw new Error('GAS_HTML_SERVICE_FRAME_PARENT_MISMATCH');
+      const eligible = candidates;
+      if (eligible.length > 1) throw new Error('GAS_HTML_SERVICE_FRAME_AMBIGUOUS');
+      if (eligible.length === 1) {
+        const frame = eligible[0];
+        const url = frame.url();
+        if (!isEligibleGasHtmlServiceFrameUrl(url) || frame.page() !== page || !page.frames().includes(frame)) {
+          throw new Error('GAS_HTML_SERVICE_FRAME_OWNERSHIP_UNVERIFIED');
+        }
+        await frame.waitForLoadState('load', { timeout: Math.max(1, deadline - Date.now()) });
+        if (frame.url() !== url || !isEligibleGasHtmlServiceFrameUrl(frame.url())) throw new Error('GAS_HTML_SERVICE_FRAME_CHANGED');
+        return { frame, url };
+      }
+      await page.waitForTimeout(Math.min(50, Math.max(1, deadline - Date.now())));
+    } while (Date.now() < deadline);
+    throw new Error('GAS_HTML_SERVICE_FRAME_NOT_FOUND');
+  }
+
+  /**
+   * Binds a Playwright Frame to its native iframe target. The supported proof is
+   * deliberately limited to a direct child of the runner-owned main frame.
+   * GasAdapter later compares Chromium TargetInfo.parentFrameId with this native root.
+   */
+  async observeRunnerOwnedOopifFrame(page: Page, frame: Frame): Promise<RunnerOwnedOopifFrameIdentity> {
+    if (!this.runnerOwnedPages.has(page) || frame.page() !== page || !page.frames().includes(frame)
+      || frame === page.mainFrame() || frame.parentFrame() !== page.mainFrame()) {
+      throw new Error('GAS_NATIVE_FRAME_OWNERSHIP_UNVERIFIED');
+    }
+    const pageSession = this.sessions.get(page);
+    if (!pageSession) throw new Error('GAS_NATIVE_PAGE_SESSION_UNAVAILABLE');
+    const pageTree = await pageSession.send('Page.getFrameTree') as { frameTree?: { frame?: { id?: unknown } } };
+    const pageFrameId = pageTree.frameTree?.frame?.id;
+    if (typeof pageFrameId !== 'string' || !pageFrameId) throw new Error('GAS_NATIVE_PAGE_IDENTITY_UNAVAILABLE');
+
+    // Playwright only permits this operation for a Frame with its own CDP target
+    // session (Chromium OOPIF). An ordinary in-process frame is rejected here.
+    const frameSession = await page.context().newCDPSession(frame);
+    try {
+      const frameTree = await frameSession.send('Page.getFrameTree') as { frameTree?: { frame?: { id?: unknown } } };
+      const frameId = frameTree.frameTree?.frame?.id;
+      if (typeof frameId !== 'string' || !frameId) throw new Error('GAS_NATIVE_FRAME_ID_UNAVAILABLE');
+      return { pageFrameId, frameId };
+    } finally {
+      await frameSession.detach();
+    }
   }
 
   async closeRunnerOwnedPage(page: Page): Promise<void> {
